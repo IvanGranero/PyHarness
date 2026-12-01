@@ -3,7 +3,7 @@
 One control flow serves every wire format (Chat Completions, Anthropic Messages, Responses). The loop owns the budget,
 the reasoning level of evidence rounds, the ``READY`` hand-over, concurrent execution of a batch of calls, the
 ``tool_actions`` records and the tool-free finalize request. A provider supplies an adapter (``ToolLoopAdapter``) that
-only knows its wire format. Layer ``llm``: no import of ``llm.client``.
+only knows its wire format. It does not import the provider client.
 """
 
 from __future__ import annotations

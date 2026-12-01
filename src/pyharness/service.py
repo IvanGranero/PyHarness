@@ -1,0 +1,219 @@
+"""Task-oriented LLM execution and usage tracking."""
+
+import inspect
+import hashlib
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any, Awaitable, Callable
+
+from pyharness import outcomes
+from pyharness.capabilities import DEFAULT_CAPABILITIES, ModelCapabilities, effective_settings
+from pyharness.prompts import PromptCatalog
+from pyharness.providers.client import LLMClient, ToolDefinition, ToolHandler, UsageCallback
+from pyharness.structured import SchemaRegistry
+from pyharness.tool_history import HistoryRecord
+from pyharness.usage import TokenPricing, TokenTracker
+
+logger = logging.getLogger(__name__)
+
+
+class LLMService:
+    """Execute named prompt tasks and track their token usage and cost."""
+
+    capabilities: ModelCapabilities = DEFAULT_CAPABILITIES
+
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str,
+        deployment: str,
+        base_url: str,
+        pricing: TokenPricing,
+        prompts: PromptCatalog,
+        schemas: SchemaRegistry | None = None,
+        audit_dir: str | None = None,
+        audit_tags: Mapping[str, str] | None = None,
+        transport: Any = None,
+        api_version: str = "",
+        api_style: str = "chat_completions",
+        usage_listener: UsageCallback | None = None,
+        tracker: TokenTracker | None = None,
+        tier: str = "",
+        vertex_project_id: str = "",
+        vertex_region: str = "",
+        capabilities: ModelCapabilities | None = None,
+        sticky_session_instance: str = "",
+    ) -> None:
+        self.capabilities = capabilities or DEFAULT_CAPABILITIES
+        self.client = LLMClient(
+            api_key=api_key,
+            model_name=model_name,
+            deployment=deployment,
+            base_url=base_url,
+            api_version=api_version,
+            api_style=api_style,
+            vertex_project_id=vertex_project_id,
+            vertex_region=vertex_region,
+            request_timeout=self.capabilities.timeout_s,
+            capabilities=self.capabilities,
+            sticky_session_instance=sticky_session_instance,
+            audit_log_dir=audit_dir,
+            transport=transport,
+        )
+        self.schemas = schemas or SchemaRegistry()
+        self.audit_tags = dict(audit_tags or {})
+        self.prompts = self._load_prompts(prompts)
+        self.tracker = tracker or TokenTracker()
+        self.tracker.register_model(model_name, pricing)
+        self.model_name = model_name
+        self.tier = tier
+        self.usage_listener = usage_listener
+        self.audit_context_id: str | None = None
+
+    async def aclose(self) -> None:
+        await self.client.aclose()
+
+    def _load_prompts(self, prompts: PromptCatalog) -> dict[str, dict[str, Any]]:
+        """Load task templates and model defaults; fail at construction, never later as "task not found"."""
+        try:
+            return prompts.load()
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load prompts.json: {exc}") from exc
+
+    async def execute_task(
+        self,
+        task_name: str,
+        kwargs: Mapping[str, Any],
+        context_id: str | None = None,
+        settings_override: Mapping[str, Any] | None = None,
+        usage_callback: UsageCallback | None = None,
+        tools: Sequence[ToolDefinition] | None = None,
+        tool_handler: ToolHandler | None = None,
+        preloaded_history: Sequence[HistoryRecord] | None = None,
+        tool_trace: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Render and execute one configured prompt task. ``tool_trace`` receives the executed
+        tool calls with their outputs."""
+        if task_name not in self.prompts:
+            raise ValueError(f"Task '{task_name}' not found in prompts.json")
+
+        task_config = self.prompts[task_name]
+        system_prompt = (
+            "\n".join(task_config["system"])
+            if isinstance(task_config["system"], list)
+            else task_config["system"]
+        )
+        template = (
+            "\n".join(task_config["template"])
+            if isinstance(task_config["template"], list)
+            else task_config["template"]
+        )
+        user_prompt = template.format(**kwargs)
+        settings = task_config.get("model_settings", {})
+        if settings_override:
+            settings = {**settings, **settings_override}
+        settings = effective_settings(settings, self.capabilities, has_tools=bool(tools and tool_handler))
+        schema_name = settings.get("response_schema")
+        if isinstance(schema_name, str):
+            schema = self.schemas.schema_for(schema_name)
+            if schema is None:
+                logger.warning("No structured-output schema registered as %r; using JSON mode.", schema_name)
+                settings = {key: value for key, value in settings.items() if key != "response_schema"}
+            else:
+                settings = {**settings, "response_schema": {"name": schema_name, "schema": schema}}
+
+        start_time = time.time()
+        logger.debug(
+            "LLM Service (%s): Executing async task '%s'",
+            self.client.model_name,
+            task_name,
+        )
+        # Filled in while requests complete; the audit record is written after the last one, so it carries the totals.
+        audit_meta: dict[str, Any] = {
+            "task_name": task_name, "task_context_id": context_id,
+            "prompt_version": task_config.get("version", "unversioned"),
+            "system_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
+            "user_sha256": hashlib.sha256(user_prompt.encode("utf-8")).hexdigest(),
+            "usage": {"tokens_in_uncached": 0, "tokens_in_cached": 0, "tokens_out": 0, "tokens_reasoning": 0, "requests": 0},
+            "cost_usd": 0.0,
+            **self.audit_tags,
+        }
+        collector = outcomes.current()
+        if collector is not None:
+            audit_meta["pipeline_stage"] = collector.stage
+
+        async def record_request_usage(usage_dict: Mapping[str, Any]) -> None:
+            self.tracker.add_usage(
+                usage_dict,
+                task_name=task_name,
+                model_name=self.model_name,
+                tier=getattr(self, "tier", ""),
+            )
+            cost = self.tracker.estimate_usage_cost(usage_dict, model_name=self.model_name)
+            outcomes.note_usage(usage_dict, cost)
+            total = audit_meta["usage"]
+            tokens_in = int(usage_dict.get("input_tokens") or 0)
+            cached = min(int((usage_dict.get("input_token_details") or {}).get("cache_read") or 0), tokens_in)
+            total["tokens_in_uncached"] += tokens_in - cached     # input_tokens is inclusive of cached (client normalisation)
+            total["tokens_in_cached"] += cached
+            total["tokens_out"] += int(usage_dict.get("output_tokens") or 0)
+            total["tokens_reasoning"] += int((usage_dict.get("output_token_details") or {}).get("reasoning") or 0)
+            total["requests"] += 1
+            audit_meta["cost_usd"] = None if cost is None or audit_meta["cost_usd"] is None else audit_meta["cost_usd"] + cost
+            for callback in (usage_callback, self.usage_listener):
+                if callback is not None:
+                    callback_result = callback(usage_dict, cost)
+                    if inspect.isawaitable(callback_result):
+                        await callback_result
+
+        try:
+            result_text, usage_dict = await self.client.generate_chat(
+                system_prompt,
+                user_prompt,
+                settings,
+                self.audit_context_id or context_id,
+                tools=tools,
+                tool_handler=tool_handler,
+                audit_metadata=audit_meta,
+                preloaded_history=preloaded_history,
+                request_usage_callback=record_request_usage,
+                tool_trace=tool_trace,
+            )
+        finally:
+            outcomes.note_call(task_name, self.model_name, time.time() - start_time)
+
+        elapsed = time.time() - start_time
+        logger.debug(
+            "LLM Service (%s): Task '%s' completed in %.2fs",
+            self.client.model_name,
+            task_name,
+            elapsed,
+        )
+        preview = (
+            result_text[:75].replace("\n", " ") + "..."
+            if len(result_text) > 75
+            else result_text
+        )
+        logger.debug("[LLM Response Preview] %s", preview)
+        return result_text
+
+    def set_audit_context(self, context_id: str | None) -> None:
+        """Override per-task audit filenames for one application run."""
+        self.audit_context_id = context_id
+
+    def set_usage_listener(self, listener: UsageCallback | None) -> None:
+        """Set a process-local observer for completed LLM usage records."""
+        self.usage_listener = listener
+
+    def set_pause_waiter(
+        self, waiter: Callable[[], Awaitable[None]] | None
+    ) -> None:
+        """Forward the application pause gate to provider-request boundaries."""
+        self.client.set_pause_waiter(waiter)
+
+    def set_request_gate(
+        self, gate: Callable[[], Awaitable[None]] | None
+    ) -> None:
+        """Forward the usage-budget gate to provider-request boundaries."""
+        self.client.set_request_gate(gate)
