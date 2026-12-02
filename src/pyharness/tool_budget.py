@@ -114,7 +114,7 @@ class AdaptiveToolBudget:
         (tool, arguments, output) information. Exposed so a caller that needs to
         distinguish *why* `decide` returned "finalize" (stagnation vs. hard-ceiling
         reached while still productive) can build an accurate message instead of a
-        generic one -- e.g. the exploit loop (tools/exploitation/orchestrator.py)
+        generic one -- e.g. the exploit loop (packages/validation/src/codeanalyzer_validation/orchestrator.py)
         reports a distinct "repeated identical payload/response" rationale only when
         this is True."""
         return self._last_round_was_stagnant
