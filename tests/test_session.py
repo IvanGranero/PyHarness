@@ -1,0 +1,151 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from pyharness import Limits, ProviderCall, ProviderReply, Session, Tool
+from pyharness.providers.scripted import ScriptedProvider
+
+
+def call(name="inspect", arguments=None, call_id="call-1"):
+    return ProviderReply(calls=[ProviderCall(call_id, name, arguments or {})])
+
+
+def tool(handler, *, mutating=False, cacheable=False):
+    return Tool(
+        name="inspect",
+        description="Inspect a value.",
+        parameters={"type": "object", "properties": {}, "required": []},
+        handler=handler,
+        mutating=mutating,
+        cacheable=cacheable,
+    )
+
+
+class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dispatch_and_result(self):
+        session = Session(ScriptedProvider([call(), "finished"]), [tool(lambda: {"value": 7})])
+        result = await session.run("inspect")
+        self.assertEqual(result.text, "finished")
+        self.assertEqual(json.loads(result.tool_calls[0]["output"])["value"], 7)
+
+    async def test_denial_never_calls_handler(self):
+        called = []
+        session = Session(
+            ScriptedProvider([call(), "denied"]),
+            [tool(lambda: called.append(True), mutating=True)],
+            approve=lambda name, arguments: False,
+        )
+        result = await session.run("inspect")
+        self.assertEqual(called, [])
+        self.assertFalse(json.loads(result.tool_calls[0]["output"])["executed"])
+
+    async def test_mutating_tool_requires_approval_callback(self):
+        with self.assertRaisesRegex(ValueError, "approve callback"):
+            Session(ScriptedProvider([]), [tool(lambda: None, mutating=True)])
+
+    async def test_unregistered_tool_and_invalid_arguments_do_not_execute(self):
+        called = []
+        provider = ScriptedProvider([
+            call(name="unknown"),
+            call(arguments={"unexpected": "value"}, call_id="call-2"),
+            "finished",
+        ])
+        result = await Session(provider, [tool(lambda: called.append(True))]).run("inspect")
+        self.assertEqual(called, [])
+        self.assertIn("error", json.loads(result.tool_calls[0]["output"]))
+        self.assertIn("error", json.loads(result.tool_calls[1]["output"]))
+
+    async def test_output_is_bounded_and_marked(self):
+        limits = Limits(tool_output_chars=100)
+        provider = ScriptedProvider([call(), "finished"])
+        result = await Session(provider, [tool(lambda: "x" * 1000)], limits).run("inspect")
+        output = result.tool_calls[0]["output"]
+        self.assertLessEqual(len(output), limits.tool_output_chars)
+        self.assertTrue(json.loads(output)["truncated"])
+
+    async def test_tool_call_budget_requests_final_without_tools(self):
+        called = []
+        provider = ScriptedProvider([call(), "finished"])
+        result = await Session(
+            provider,
+            [tool(lambda: called.append(True))],
+            Limits(max_tool_calls=1),
+        ).run("inspect")
+        self.assertEqual(len(called), 1)
+        self.assertEqual(result.text, "finished")
+        self.assertEqual(provider.requests[-1]["tools"], [])
+
+    async def test_cancellation_releases_session(self):
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def waiting(messages, tools):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        provider = ScriptedProvider([waiting, "recovered"])
+        session = Session(provider, [])
+        run = session.send("wait")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        run.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run
+        await asyncio.sleep(0)
+        self.assertTrue(cleaned.is_set())
+        self.assertEqual((await session.send("again")).text, "recovered")
+
+    async def test_session_caches_are_isolated(self):
+        called = []
+        both_started = asyncio.Event()
+
+        def make_handler(value):
+            async def handler():
+                called.append(value)
+                if len(called) == 2:
+                    both_started.set()
+                await both_started.wait()
+                return {"value": value}
+            return handler
+
+        first = Session(ScriptedProvider([call(), call(call_id="call-2"), "first"]),
+                        [tool(make_handler("first"), cacheable=True)])
+        second = Session(ScriptedProvider([call(), call(call_id="call-2"), "second"]),
+                         [tool(make_handler("second"), cacheable=True)])
+        first_result, second_result = await asyncio.wait_for(
+            asyncio.gather(first.run("inspect", label="shared"), second.run("inspect", label="shared")),
+            timeout=5,
+        )
+        self.assertCountEqual(called, ["first", "second"])
+        for result, expected in ((first_result, "first"), (second_result, "second")):
+            self.assertEqual([json.loads(item["output"])["value"] for item in result.tool_calls],
+                             [expected, expected])
+
+    async def test_transcript_reload_continues_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.jsonl"
+            first = Session(ScriptedProvider(["first response"]), [], transcript=path)
+            await first.send("first question")
+            provider = ScriptedProvider(["second response"])
+            second = Session(provider, [], transcript=path)
+            await second.send("second question")
+            contents = [message.get("content") for message in provider.requests[0]["messages"]]
+            self.assertIn("first question", contents)
+            self.assertIn("first response", contents)
+            self.assertIn("second question", contents)
+
+    async def test_provider_error_is_not_a_success(self):
+        session = Session(ScriptedProvider([RuntimeError("provider failed")]), [])
+        run = session.run("test")
+        with self.assertRaisesRegex(RuntimeError, "provider failed"):
+            await run
+        events = [event async for event in run]
+        self.assertEqual(events[-1].kind, "error")
+
+
+if __name__ == "__main__":
+    unittest.main()
