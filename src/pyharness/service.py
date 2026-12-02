@@ -9,7 +9,7 @@ from typing import Any, Awaitable, Callable
 
 from pyharness import outcomes
 from pyharness.capabilities import DEFAULT_CAPABILITIES, ModelCapabilities, effective_settings
-from pyharness.prompts import PromptCatalog
+from pyharness.prompts import CACHE_BREAKPOINT, PromptCatalog
 from pyharness.providers.client import LLMClient, ToolDefinition, ToolHandler, UsageCallback
 from pyharness.structured import SchemaRegistry
 from pyharness.tool_history import HistoryRecord
@@ -135,6 +135,9 @@ class LLMService:
             "prompt_version": task_config.get("version", "unversioned"),
             "system_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
             "user_sha256": hashlib.sha256(user_prompt.encode("utf-8")).hexdigest(),
+            # What a prefix cache can reuse across requests: the system prompt plus the user text before the breakpoint.
+            "prefix_sha256": hashlib.sha256(
+                (system_prompt + "\n" + user_prompt.partition(CACHE_BREAKPOINT)[0]).encode("utf-8")).hexdigest(),
             "usage": {"tokens_in_uncached": 0, "tokens_in_cached": 0, "tokens_out": 0, "tokens_reasoning": 0, "requests": 0},
             "cost_usd": 0.0,
             **self.audit_tags,
