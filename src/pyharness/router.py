@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pyharness.prompts import PromptCatalog
 from pyharness.providers.client import ToolDefinition, ToolHandler, UsageCallback
 from pyharness.tool_history import HistoryRecord
+from pyharness.tool_loop import LoopHooks
 
 
 class TaskRoutingProfile(BaseModel):
@@ -131,6 +132,7 @@ class TieredLLMService:
         tool_handler: ToolHandler | None = None,
         preloaded_history: Sequence[HistoryRecord] | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
+        hooks: LoopHooks | None = None,
     ) -> str:
         tier = self._tier_for(task_name, kwargs, settings_override)
         profile = self.task_profiles.get(task_name)
@@ -139,11 +141,11 @@ class TieredLLMService:
             effective_settings.update({
                 key: value for key, value in settings_override.items() if key != "tier"
             })
-        trace_kwargs = {} if tool_trace is None else {"tool_trace": tool_trace}
+        optional = {key: value for key, value in (("tool_trace", tool_trace), ("hooks", hooks)) if value is not None}
         service = self.services[tier]
         return await service.execute_task(
             task_name, kwargs, context_id, effective_settings or None, usage_callback, tools, tool_handler,
-            preloaded_history, **trace_kwargs,
+            preloaded_history, **optional,
         )
 
     @property

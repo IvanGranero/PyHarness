@@ -10,6 +10,7 @@ from typing import Any
 
 from pyharness import outcomes
 from pyharness.tool_history import HistoryRecord
+from pyharness.tool_loop import LoopHooks
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,7 @@ class AgentRuntime:
         tool_registry: Any = None,
         preloaded_history: Sequence[HistoryRecord] | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
+        hooks: LoopHooks | None = None,
     ) -> str:
         registry = tool_registry if tool_registry is not None else self.tool_registry
 
@@ -135,6 +137,8 @@ class AgentRuntime:
                 request["preloaded_history"] = preloaded_history
             if tool_trace is not None:
                 request["tool_trace"] = tool_trace
+            if hooks is not None:
+                request["hooks"] = hooks
 
             return await self.llm.execute_task(
                 **request,

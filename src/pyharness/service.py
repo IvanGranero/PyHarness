@@ -12,6 +12,7 @@ from pyharness.capabilities import DEFAULT_CAPABILITIES, ModelCapabilities, effe
 from pyharness.prompts import CACHE_BREAKPOINT, PromptCatalog
 from pyharness.providers.client import LLMClient, ToolDefinition, ToolHandler, UsageCallback
 from pyharness.structured import SchemaRegistry
+from pyharness.tool_loop import LoopHooks
 from pyharness.tool_history import HistoryRecord
 from pyharness.usage import TokenPricing, TokenTracker
 
@@ -92,9 +93,10 @@ class LLMService:
         tool_handler: ToolHandler | None = None,
         preloaded_history: Sequence[HistoryRecord] | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
+        hooks: LoopHooks | None = None,
     ) -> str:
         """Render and execute one configured prompt task. ``tool_trace`` receives the executed
-        tool calls with their outputs."""
+        tool calls with their outputs. ``hooks`` is the host's tool-loop policy (``LoopHooks``)."""
         if task_name not in self.prompts:
             raise ValueError(f"Task '{task_name}' not found in prompts.json")
 
@@ -182,6 +184,7 @@ class LLMService:
                 preloaded_history=preloaded_history,
                 request_usage_callback=record_request_usage,
                 tool_trace=tool_trace,
+                hooks=hooks,
             )
         finally:
             outcomes.note_call(task_name, self.model_name, time.time() - start_time)

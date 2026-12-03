@@ -31,6 +31,88 @@ configuration and must close the provider with `await provider.aclose()`. Its HT
 The documented top-level exports and integration modules are alpha APIs: preserve compatibility when possible, but
 they are not yet covered by a stable-version guarantee. Modules or underscored names not documented here are internal.
 
+## Loop hooks
+
+`LoopHooks` is the host's policy for one tool loop. Pass it as `hooks=` to `Session`, `LLMClient.generate_chat`,
+`LLMService.execute_task`, `TieredLLMService.execute_task` or `AgentRuntime.execute` (with an `LLMService` behind it).
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `validate_answer(text, tool_actions)` | `None` | Checks an answer. `None` or `""` accepts it; another string is sent back as one user turn in the same conversation. May be `async`. |
+| `max_answer_repairs` | `2` | How many corrections may be requested. The answer after the last one is returned unchecked. |
+| `finish_notice` | `None` | Replaces the instruction sent when the tool-call or tool-output budget ends, exactly as written. |
+
+- `tool_actions` is a copy of the tool calls so far, each with `name`, `arguments`, `output` and `executed`.
+- A correction consumes no tool call. The model may call tools again if budget remains.
+- If the validator raises or returns another type, the answer is accepted; the failure is logged and reported as an
+  `answer_validator_error` event. A rejected answer is reported as `answer_rejected`, so a listener knows that the
+  text it just received was sent back.
+- Cancelling the run cancels an `async` validator. A rejected answer and its correction enter the conversation
+  together, only after the validator has returned.
+- Not validated: tasks without tools, `single_tool_call` tasks, and the answer to the tool-free request made when a
+  budget ends.
+
+A coding assistant that may only say "done" after the tests passed (`python examples/loop_hooks.py`, offline):
+
+```python
+"""Offline: a coding assistant may only say it is done after the tests have passed."""
+
+import asyncio
+import json
+
+from pyharness import LoopHooks, ProviderCall, ProviderReply, Session, Tool
+from pyharness.providers.scripted import ScriptedProvider
+
+
+def tests_have_passed(text, tool_actions):
+    """``None`` accepts the answer; a message sends the model back, in the same conversation."""
+    runs = [json.loads(a["output"]) for a in tool_actions if a["name"] == "run_tests" and a["executed"]]
+    if runs and runs[-1].get("passed"):
+        return None
+    return "The tests have not passed yet. Run them and fix any failure before you answer."
+
+
+async def main() -> None:
+    run_tests = Tool(
+        name="run_tests",
+        description="Run the project's test suite.",
+        parameters={"type": "object", "properties": {}, "required": []},
+        handler=lambda: {"passed": True},
+    )
+    provider = ScriptedProvider([
+        "Done, I fixed the bug.",
+        ProviderReply(calls=[ProviderCall("1", "run_tests", {})]),
+        "Done, and the tests pass.",
+    ])
+    hooks = LoopHooks(
+        validate_answer=tests_have_passed,
+        finish_notice="No more tool calls. Say what you changed and what is still unverified.",
+    )
+    async with Session(provider, [run_tests], hooks=hooks).send("Fix the failing test.") as run:
+        async for event in run:
+            if event.kind == "answer_rejected":
+                print("sent back:", event.data["message"])
+        print((await run).text)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+## Request options and timeouts
+
+The model capability `timeout_s` bounds each provider request. The model setting `tool_round_timeout` (seconds) sets a
+shorter bound for requests sent at the reduced reasoning level of tool rounds; a timeout is retried once. Code that
+calls the provider client directly passes `RequestOptions(timeout=...)` as the positional argument of
+`chat_completions`, `responses` or `messages`; it is never part of the request body. The value is httpx's read timeout.
+Replies are not streamed, so it bounds the wait for the reply.
+
+## Changes
+
+- Added `LoopHooks`, `RequestOptions` and the `tool_round_timeout` model setting.
+- The built-in notices sent when the tool budget ends, or after a tool call written as text, no longer ask for JSON.
+  A host that relies on that wording sets `finish_notice`, or states the answer format in its own prompt.
+
 ## Trust and safety
 
 No workspace tools are enabled automatically. Opt-in shell commands execute with the operating-system user's

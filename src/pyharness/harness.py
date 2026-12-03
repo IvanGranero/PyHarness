@@ -3,7 +3,7 @@
 A host supplies a ``Provider`` (the model side: it only answers a message list), the ``Tool`` objects it authorizes and
 immutable ``Limits``. The session owns the rest: the ``AgentRuntime``, ``run_tool_loop`` and a private ``ToolRegistry``
 (allow-list, argument guards, per-turn cache, output caps with a ``truncated`` marker), plus approval of mutating tools,
-events, an optional transcript and optional compaction. It reads no configuration file, starts no event loop and owns no
+events, an optional transcript, optional compaction and optional ``LoopHooks``. It reads no configuration file, starts no event loop and owns no
 provider connection: the caller's loop and provider are borrowed.
 
 ``run(prompt)`` is one isolated conversation. ``send(message)`` continues the session's own conversation. Both return an
@@ -24,7 +24,7 @@ from typing import Any, Protocol
 from pyharness.context import SUMMARY_PREFIX, SUMMARY_PROMPT, Compaction, estimate_tokens, split_for_compaction
 from pyharness.events import AgentRun, emit
 from pyharness.runtime import AgentRuntime
-from pyharness.tool_loop import Reply, ToolCall, budget_notice, run_tool_loop
+from pyharness.tool_loop import LoopHooks, Reply, ToolCall, budget_notice, run_tool_loop
 from pyharness.tool_registry import TRUNCATED_OUTPUT, ToolRegistry
 from pyharness.transcript import Transcript
 
@@ -139,6 +139,10 @@ class _Adapter:
         for call, output in zip(reply.calls, outputs):
             self.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": output})
 
+    def append_feedback(self, reply: Reply, message: str) -> None:
+        # ``correction`` marks a user message the user did not write: compaction does not count it as a new turn.
+        self.messages.extend([self.assistant(reply.text), {"role": "user", "content": message, "correction": True}])
+
     async def finalize(self, notice: str) -> tuple[str, ProviderReply]:
         response = await self._ask([*self.messages, {"role": "user", "content": notice}], ())
         return response.text or "", response
@@ -173,7 +177,7 @@ class _HarnessLLM:
                 adapter, invoke=invoke, request_kwargs={}, round_kwargs=lambda effort: {},
                 round_effort_rejected=lambda exc, effort, answered: False,
                 max_tool_calls=self.session.limits.max_tool_calls, adaptive_budget=None, tool_actions=actions,
-                can_dispatch=self.can_dispatch,
+                can_dispatch=self.can_dispatch, hooks=self.session.hooks,
             )
         finally:
             if tool_trace is not None:
@@ -203,12 +207,14 @@ class Session:
         approve: Approver | None = None,
         transcript: str | Path | None = None,
         compaction: Compaction | None = None,
+        hooks: LoopHooks | None = None,
     ) -> None:
         self.provider = provider
         self.limits = copy.copy(limits)
         self.system = system
         self.approve = approve
         self.compaction = compaction
+        self.hooks = hooks
         self._definitions = [{"name": t.name, "description": t.description, "parameters": copy.deepcopy(dict(t.parameters))}
                              for t in tools]
         self._handlers = {t.name: t.handler for t in tools}

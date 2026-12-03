@@ -9,13 +9,22 @@ only knows its wire format. It does not import the provider client.
 from __future__ import annotations
 
 import asyncio
+import copy
+import inspect
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from pyharness import outcomes
+from pyharness.events import emit
 from pyharness.tool_budget import AdaptiveToolBudget
+
+logger = logging.getLogger(__name__)
+
+# How many times ``LoopHooks.validate_answer`` may send the model back to correct an answer, unless the host says otherwise.
+MAX_ANSWER_REPAIRS = 2
 
 # Appended to the per-turn budget message of an evidence round (reasoning at round level). A reply with no tool call is
 # asked again at the task's effort anyway, so a full answer written here would be discarded: ask for a one-word signal.
@@ -23,10 +32,35 @@ ROUND_READY_NOTICE = " If you need no further tool call, reply with exactly READ
 ROUND_READY_SIGNAL = "READY"
 
 TOOL_LIMIT_NOTICE = (
-    "The bounded evidence budget of {limit} tool calls is exhausted. "
-    "Do not call tools. Return the complete final JSON decision now using the evidence already supplied."
+    "The budget of {limit} tool calls is exhausted. "
+    "Do not call tools. Return your final answer now, using the results already supplied."
 )
 OUTPUT_LIMIT_NOTICE = "The tool-output budget is exhausted. Return the final answer using only the results supplied."
+
+AnswerValidator = Callable[[str, Sequence[Mapping[str, Any]]], "str | None | Awaitable[str | None]"]
+
+
+@dataclass(frozen=True)
+class LoopHooks:
+    """A host's policy for one tool loop. Every field is optional; hooks are passed unchanged down to ``run_tool_loop``.
+
+    ``validate_answer(text, tool_actions)`` checks an answer (a reply without tool calls). ``tool_actions`` is a copy of
+    the executed and skipped tool calls so far. It may be a coroutine function. ``None`` or ``""`` accepts the answer;
+    any other string is sent back as one user turn in the same conversation (no tool call is consumed) and the model
+    answers again. It is asked at most ``max_answer_repairs`` times; the answer after the last correction is returned
+    without being validated. If it raises or returns another type, the answer is accepted and the failure is logged and
+    reported. Cancellation propagates. The answer of the tool-free request made when a budget ends is not validated.
+
+    ``finish_notice`` replaces the built-in instruction sent when the tool-call or tool-output budget ends. It is sent
+    exactly as written."""
+
+    validate_answer: AnswerValidator | None = None
+    max_answer_repairs: int = MAX_ANSWER_REPAIRS
+    finish_notice: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_answer_repairs < 0:
+            raise ValueError("max_answer_repairs must be non-negative")
 
 
 def is_round_ready(content: Any) -> bool:
@@ -75,6 +109,10 @@ class ToolLoopAdapter(Protocol):
     async def finalize(self, notice: str) -> tuple[str, Any]:
         """A tool-free request with ``notice``; returns (text, response)."""
 
+    # Optional. Required only when the hooks have a ``validate_answer``:
+    # def append_feedback(self, reply: Reply, message: str) -> None:
+    #     """Add the model's answer and a user message asking for a correction to the conversation (append-only)."""
+
 
 async def run_single_call(
     adapter: ToolLoopAdapter,
@@ -95,6 +133,22 @@ async def run_single_call(
     return reply.text, response, tool_actions
 
 
+async def _answer_problem(validate: AnswerValidator, text: str, tool_actions: Sequence[Mapping[str, Any]]) -> str | None:
+    """The correction the host asks for, or None to accept. A faulty validator must not lose the answer."""
+    try:
+        problem = validate(text, tuple(copy.deepcopy(action) for action in tool_actions))
+        if inspect.isawaitable(problem):
+            problem = await problem
+        if problem is not None and not isinstance(problem, str):
+            raise TypeError(f"validate_answer returned {type(problem).__name__}, expected str or None")
+    except Exception as exc:  # noqa: BLE001 - CancelledError is not an Exception and propagates
+        logger.exception("validate_answer failed; the answer is accepted")
+        outcomes.note_degradation("answer_validator_failed")
+        emit("answer_validator_error", error=f"{type(exc).__name__}: {exc}")
+        return None
+    return problem or None
+
+
 async def run_tool_loop(
     adapter: ToolLoopAdapter,
     *,
@@ -107,11 +161,19 @@ async def run_tool_loop(
     tool_actions: list[dict[str, Any]],
     round_effort: str | None = None,
     can_dispatch: Callable[[], bool] | None = None,
+    hooks: LoopHooks | None = None,
 ) -> tuple[str, Any, list[dict[str, Any]]]:
     """Run rounds until the model answers or the budget ends. ``tool_actions`` is filled in place, so it holds every
     executed call even when a provider error ends the loop. A hard output budget checks before each dispatch, so
-    calls run in order and skipped calls are recorded but do not enter the provider transcript."""
+    calls run in order and skipped calls are recorded but do not enter the provider transcript.
+
+    ``hooks`` is the host's policy (see ``LoopHooks``); a ``validate_answer`` needs an adapter with
+    ``append_feedback``."""
+    hooks = hooks or LoopHooks()
+    if hooks.validate_answer is not None and not hasattr(adapter, "append_feedback"):
+        raise TypeError("validate_answer needs an adapter with append_feedback")
     calls_used = 0
+    repairs = 0
     turn = 0
     # ``round_effort`` (e.g. "none") applies to evidence rounds only. A reply without tool calls is the answer; one
     # written at round effort is asked for again at the task's effort (``answer_effort``), once.
@@ -125,7 +187,8 @@ async def run_tool_loop(
         limit = budget.max_calls if budget is not None else max_tool_calls
         remaining = max(0, limit - calls_used)
         if can_dispatch is not None and (not remaining or not can_dispatch()):
-            notice = OUTPUT_LIMIT_NOTICE if remaining else TOOL_LIMIT_NOTICE.format(limit=limit)
+            notice = hooks.finish_notice or (
+                OUTPUT_LIMIT_NOTICE if remaining else TOOL_LIMIT_NOTICE.format(limit=limit))
             text, final_response = await adapter.finalize(notice)
             return text, final_response, tool_actions
         try:
@@ -148,6 +211,15 @@ async def run_tool_loop(
                     "round_ready_signal" if is_round_ready(reply.text) else "answer_regenerated_with_reasoning"
                 )
                 continue
+            if hooks.validate_answer is not None and repairs < hooks.max_answer_repairs:
+                problem = await _answer_problem(hooks.validate_answer, reply.text, tool_actions)
+                if problem:
+                    repairs += 1
+                    adapter.append_feedback(reply, problem)
+                    outcomes.note_degradation("answer_repair_turn")
+                    emit("answer_rejected", repair=repairs, limit=hooks.max_answer_repairs, message=problem)
+                    answer_effort = True  # the corrected answer is written at the task's effort
+                    continue
             return reply.text, response, tool_actions
         answer_effort = False
         turn += 1
@@ -188,5 +260,5 @@ async def run_tool_loop(
             limit = budget.max_calls
         elif calls_used < max_tool_calls:
             continue
-        text, final_response = await adapter.finalize(TOOL_LIMIT_NOTICE.format(limit=limit))
+        text, final_response = await adapter.finalize(hooks.finish_notice or TOOL_LIMIT_NOTICE.format(limit=limit))
         return text, final_response, tool_actions

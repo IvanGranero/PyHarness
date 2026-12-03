@@ -19,7 +19,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-# turn_start, text, tool_start, tool_end, approval_request, approval, usage, retry, compaction, then one terminal kind.
+# turn_start, text, tool_start, tool_end, approval_request, approval, usage, retry, compaction, answer_rejected,
+# answer_validator_error, then one terminal kind.
 TERMINAL_EVENTS = frozenset({"done", "error", "cancelled"})
 
 

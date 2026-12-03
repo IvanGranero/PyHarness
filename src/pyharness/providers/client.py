@@ -26,7 +26,7 @@ from pyharness import structured
 from pyharness.capabilities import DEFAULT_CAPABILITIES, REASONING_LEVELS, ModelCapabilities
 from pyharness.prompts import CACHE_BREAKPOINT
 from pyharness.audit import AuditStore
-from pyharness.tool_loop import Reply, ToolCall, budget_notice, run_single_call, run_tool_loop
+from pyharness.tool_loop import LoopHooks, Reply, ToolCall, budget_notice, run_single_call, run_tool_loop
 from pyharness.tool_history import HistoryRecord, normalize_history
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,7 @@ _TEXT_TOOL_REPAIR_TURNS = 2
 _TEXT_TOOL_REPAIR_NOTICE = (
     "Your previous reply wrote a tool call as text, so nothing was executed. Call tools only through the native "
     "function-calling interface, with the declared arguments; or, if the evidence already supplied is enough, "
-    "return the complete final JSON now."
+    "return your final answer now."
 )
 
 def pool_rebuilds_remaining(max_rebuilds: int, already_rebuilt: bool) -> bool:
@@ -544,6 +544,10 @@ class _ChatLoop:
         for call, output in zip(reply.calls, outputs):
             self.conversation.append({"role": "tool", "tool_call_id": call.id, "content": output})
 
+    def append_feedback(self, reply: Reply, message: str) -> None:
+        self.conversation.append({"role": "assistant", "content": reply.text})
+        self.conversation.append({"role": "user", "content": message})
+
     async def finalize(self, notice: str) -> tuple[str, Any]:
         final_messages = [*self.conversation, {"role": "user", "content": notice}]
         finalize_kwargs = {key: value for key, value in self.request_kwargs.items() if key != "parallel_tool_calls"}
@@ -646,6 +650,11 @@ class _AnthropicLoop:
             for call, output in zip(reply.calls, outputs)
         ]})
 
+    def append_feedback(self, reply: Reply, message: str) -> None:
+        # The raw content blocks (thinking signatures included) go back verbatim, then the correction.
+        self.conversation.append({"role": "assistant", "content": self._content})
+        self.conversation.append({"role": "user", "content": message})
+
     async def finalize(self, notice: str) -> tuple[str, Any]:
         final_messages = [*self._request_messages(None), {"role": "user", "content": notice}]
         finalize_kwargs = dict(self.request_kwargs)
@@ -725,6 +734,10 @@ class _ResponsesLoop:
             {"type": "function_call_output", "call_id": call.id, "output": output}
             for call, output in zip(reply.calls, outputs)
         ]
+
+    def append_feedback(self, reply: Reply, message: str) -> None:
+        # The answer is already in the server-side conversation (``previous_id``): only the correction is sent next.
+        self.pending = [{"role": "user", "content": message}]
 
     async def finalize(self, notice: str) -> tuple[str, Any]:
         # The pending outputs MUST be included: continuing via previous_response_id while the last response has
@@ -1730,9 +1743,11 @@ class LLMClient:
         preloaded_history: Sequence[HistoryRecord] | None = None,
         request_usage_callback: Callable[[Mapping[str, Any]], Any] | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
+        hooks: LoopHooks | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Run one chat task. ``tool_trace``, when given, receives every executed tool call
-        (name, arguments, output) -- also when the run is cancelled or fails part-way."""
+        (name, arguments, output) -- also when the run is cancelled or fails part-way. ``hooks`` apply to the tool loop;
+        a task without tools, or with ``single_tool_call``, has no loop and ignores them."""
         settings = model_settings or {}
         client, client_key = self._next_client()
         single_tool_call = bool(settings.get("single_tool_call"))
@@ -1809,6 +1824,7 @@ class LLMClient:
                         adaptive_budget=adaptive_budget,
                         tool_actions=tool_actions,
                         round_effort=settings.get("tool_round_effort"),
+                        hooks=hooks,
                     )
             else:
                 if _is_anthropic_messages_style(self.api_style):

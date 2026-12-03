@@ -25,6 +25,8 @@ jobs:
         run: |
           cp -R tests "$RUNNER_TEMP/pyharness-tests"
           cp examples/scripted_agent.py "$RUNNER_TEMP/pyharness-example.py"
+          cp examples/loop_hooks.py "$RUNNER_TEMP/pyharness-hooks-example.py"
           cd "$RUNNER_TEMP"
           python -I -m unittest discover -s pyharness-tests -v
           python -I pyharness-example.py
+          python -I pyharness-hooks-example.py
