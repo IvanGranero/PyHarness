@@ -14,6 +14,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -289,6 +290,16 @@ def _is_anthropic_messages_style(api_style: str) -> bool:
     return api_style in _ANTHROPIC_MESSAGES_STYLES
 
 
+@dataclass(frozen=True)
+class RequestOptions:
+    """How the client sends one request. These are never part of the request body.
+
+    ``timeout`` replaces the client's timeout for this request, in seconds. It is httpx's read timeout (the longest wait
+    between bytes); replies are not streamed, so it bounds the wait for the reply."""
+
+    timeout: float | None = None
+
+
 class _Pool:
     """One httpx connection pool plus the bookkeeping needed to retire it gracefully."""
 
@@ -400,12 +411,16 @@ class _ProviderClient:
             )
         return data
 
-    async def _post(self, path: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def _post(self, path: str, body: Mapping[str, Any],
+                    options: RequestOptions | None = None) -> dict[str, Any]:
         pool = self._pool
         pool.inflight += 1
+        timeout: Any = httpx.USE_CLIENT_DEFAULT
+        if options is not None and options.timeout is not None:
+            timeout = httpx.Timeout(options.timeout, connect=10.0)
         try:
             try:
-                response = await pool.http.post(self._base_url + path, params=self._query, json=body)
+                response = await pool.http.post(self._base_url + path, params=self._query, json=body, timeout=timeout)
             except httpx.TimeoutException as exc:
                 raise ProviderTimeoutError(f"Request timed out ({type(exc).__name__}: {exc})") from exc
             except httpx.TransportError as exc:
@@ -416,23 +431,24 @@ class _ProviderClient:
             if pool.retired and pool.inflight == 0:
                 await self._close(pool)
 
-    async def chat_completions(self, **body: Any) -> dict[str, Any]:
-        return await self._post("/chat/completions", body)
+    # ``options`` is positional-only, so a body field of any name still reaches the provider.
+    async def chat_completions(self, options: RequestOptions | None = None, /, **body: Any) -> dict[str, Any]:
+        return await self._post("/chat/completions", body, options)
 
-    async def responses(self, **body: Any) -> dict[str, Any]:
-        return await self._post("/responses", body)
+    async def responses(self, options: RequestOptions | None = None, /, **body: Any) -> dict[str, Any]:
+        return await self._post("/responses", body, options)
 
-    async def messages(self, **body: Any) -> dict[str, Any]:
+    async def messages(self, options: RequestOptions | None = None, /, **body: Any) -> dict[str, Any]:
         """Call the standard Messages endpoint or Anthropic's Vertex rawPredict endpoint."""
         if self._api_style != "anthropic_vertex":
-            return await self._post("/messages", body)
+            return await self._post("/messages", body, options)
         model = body.pop("model")
         body.setdefault("anthropic_version", _VERTEX_ANTHROPIC_VERSION)
         path = (
             f"/projects/{self._vertex_project_id}/locations/{self._vertex_region}"
             f"/publishers/anthropic/models/{model}:rawPredict"
         )
-        return await self._post(path, body)
+        return await self._post(path, body, options)
 
 
 ProviderClient = _ProviderClient
@@ -440,6 +456,14 @@ ProviderClient = _ProviderClient
 
 # ---- Tool-loop adapters ----------------------------------------------------
 # The control flow of an evidence round is in pyharness/tool_loop.py; these classes only know one wire format.
+# ``round_timeout`` applies to a request sent at round effort (``ready``): such a request is short, so a reply that takes
+# much longer is a stalled request, and a timeout is retried. Every other request keeps the client's timeout.
+
+
+def _round_options(round_timeout: float | None, ready: bool) -> tuple[RequestOptions, ...]:
+    """The positional ``options`` argument of one round request; empty when the client's defaults apply."""
+    return (RequestOptions(timeout=round_timeout),) if ready and round_timeout else ()
+
 
 _MAX_CACHE_BREAKPOINTS = 4  # Anthropic's limit per request
 
@@ -448,9 +472,11 @@ class _ChatLoop:
     """Chat Completions: ``tool_calls`` on the assistant message, ``role: tool`` results, textual-call recovery."""
 
     def __init__(self, llm: LLMClient, client: ProviderClient, messages: Sequence[ChatMessage],
-                 tool_specs: list[dict[str, Any]], request_kwargs: Mapping[str, Any], client_key: str | None) -> None:
+                 tool_specs: list[dict[str, Any]], request_kwargs: Mapping[str, Any], client_key: str | None,
+                 round_timeout: float | None = None) -> None:
         self.llm, self.client, self.tool_specs = llm, client, tool_specs
         self.request_kwargs, self.client_key = request_kwargs, client_key
+        self.round_timeout = round_timeout
         self.conversation: list[ChatMessage] = list(messages)
         self.repair_turns = 0
         self._message: Mapping[str, Any] = {}
@@ -460,7 +486,9 @@ class _ChatLoop:
         if remaining is not None:
             request_messages.append({"role": "user", "content": budget_notice(remaining, ready)})
         return await self.llm._with_retries(
-            lambda: self.client.chat_completions(messages=request_messages, tools=self.tool_specs, **kwargs),
+            lambda: self.client.chat_completions(
+                *_round_options(self.round_timeout, ready),
+                messages=request_messages, tools=self.tool_specs, **kwargs),
             request_details={
                 "endpoint": "/chat/completions",
                 "messages": request_messages,
@@ -539,9 +567,11 @@ class _AnthropicLoop:
     the per-turn budget message as a text block of the last user message. Neither is stored in the conversation."""
 
     def __init__(self, llm: LLMClient, client: ProviderClient, system_prompt: Any, messages: Sequence[Mapping[str, Any]],
-                 tool_specs: list[dict[str, Any]], request_kwargs: Mapping[str, Any], client_key: str | None) -> None:
+                 tool_specs: list[dict[str, Any]], request_kwargs: Mapping[str, Any], client_key: str | None,
+                 round_timeout: float | None = None) -> None:
         self.llm, self.client, self.system_prompt, self.tool_specs = llm, client, system_prompt, tool_specs
         self.request_kwargs, self.client_key = request_kwargs, client_key
+        self.round_timeout = round_timeout
         self.conversation: list[dict[str, Any]] = list(messages)
         self._content: Any = None
 
@@ -578,6 +608,7 @@ class _AnthropicLoop:
         )
         return await self.llm._with_retries(
             lambda: self.client.messages(
+                *_round_options(self.round_timeout, ready),
                 system=self.system_prompt, messages=messages, tools=self.tool_specs, **kwargs,
             ),
             request_details={
@@ -641,9 +672,11 @@ class _ResponsesLoop:
     """Responses API: continuation by ``previous_response_id``; only the pending ``function_call_output`` items are sent."""
 
     def __init__(self, llm: LLMClient, client: ProviderClient, messages: Sequence[ChatMessage],
-                 tool_specs: list[dict[str, Any]], request_kwargs: Mapping[str, Any], client_key: str | None) -> None:
+                 tool_specs: list[dict[str, Any]], request_kwargs: Mapping[str, Any], client_key: str | None,
+                 round_timeout: float | None = None) -> None:
         self.llm, self.client, self.tool_specs = llm, client, tool_specs
         self.request_kwargs, self.client_key = request_kwargs, client_key
+        self.round_timeout = round_timeout
         self.pending: list[Any] = list(messages)
         self.previous_id: str | None = None
         self._request_previous_id: str | None = None
@@ -657,7 +690,9 @@ class _ResponsesLoop:
             request_input.append({"role": "user", "content": budget_notice(remaining, ready)})
         self._request_previous_id = self.previous_id
         response = await self.llm._with_retries(
-            lambda: self.client.responses(input=request_input, tools=self.tool_specs, **call_kwargs),
+            lambda: self.client.responses(
+                *_round_options(self.round_timeout, ready),
+                input=request_input, tools=self.tool_specs, **call_kwargs),
             request_details={
                 "endpoint": "/responses",
                 "input": request_input,
@@ -1709,6 +1744,11 @@ class LLMClient:
             ),
         )
         max_tool_calls = int(settings.get("max_tool_calls", 6))
+        round_timeout = settings.get("tool_round_timeout")
+        if round_timeout is not None:
+            round_timeout = float(round_timeout)
+            if round_timeout <= 0:
+                raise ValueError("tool_round_timeout must be a positive number of seconds")
         adaptive_budget = settings.get("adaptive_tool_budget")
         if adaptive_budget is not None and not isinstance(adaptive_budget, Mapping):
             adaptive_budget = None
@@ -1745,11 +1785,12 @@ class LLMClient:
                 single = single_tool_call
                 tool_specs = self._tool_specs(tools, strict=not single)
                 if _is_anthropic_messages_style(self.api_style):
-                    adapter = _AnthropicLoop(self, client, request_system, messages, tool_specs, request_kwargs, client_key)
+                    adapter = _AnthropicLoop(self, client, request_system, messages, tool_specs, request_kwargs,
+                                             client_key, round_timeout)
                 elif self.api_style == "responses":
-                    adapter = _ResponsesLoop(self, client, messages, tool_specs, request_kwargs, client_key)
+                    adapter = _ResponsesLoop(self, client, messages, tool_specs, request_kwargs, client_key, round_timeout)
                 else:
-                    adapter = _ChatLoop(self, client, messages, tool_specs, request_kwargs, client_key)
+                    adapter = _ChatLoop(self, client, messages, tool_specs, request_kwargs, client_key, round_timeout)
                 def invoke(name: str, arguments: Mapping[str, Any]) -> Awaitable[str]:
                     return self._invoke_tool_handler(tool_handler, name, arguments)
 
