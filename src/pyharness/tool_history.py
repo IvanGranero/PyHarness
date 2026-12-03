@@ -6,8 +6,8 @@ at the LLM client boundary, not in agents or history producers.
 
 Position is part of the record: a tool record with ``after_prompt`` set (every record built here) is
 placed after the follow-up run's user prompt, exactly where it would sit had the earlier run continued.
-The prompt's leading bytes (graph, source) then stay identical to the earlier run's, so the provider's
-prefix cache still applies. Records without it (REPL conversation turns) stay before the prompt.
+The prompt's leading bytes (the task's data) then stay identical to the earlier run's, so the provider's
+prefix cache still applies. Records without it (earlier conversation turns) stay before the prompt.
 """
 
 from __future__ import annotations

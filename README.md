@@ -1,6 +1,6 @@
 # PyHarness
 
-PyHarness is an alpha Python library for embedding tool-using agents in an application. The host supplies the provider, tools, approval policy and event loop. It does not need CodeAnalyzer, Neo4j or a GUI.
+PyHarness is an alpha Python library for embedding tool-using agents in an application. The host supplies the provider, tools, approval policy and event loop. It does not need a database or a GUI.
 
 ## Install and try
 

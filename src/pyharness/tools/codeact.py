@@ -1,7 +1,7 @@
 """CodeAct agent: a coding-tier model that other agents call as a tool (``codeact``).
 
 The caller hands over one to five related questions about the repository. The ``codeact_agent`` task (tier ``coding``)
-writes small Python programs and runs them through the sandbox in ``python_sandbox.run_python``, reusing one program or scan
+writes small Python programs and runs them through the sandbox in ``python_sandbox.run_python``, reusing one program or pass
 for several questions. The reply is a hypothesis: ``trust`` is always ``model`` and ``executions`` carries the program
 output that backs it. Every question gets its own result; a question the model leaves unanswered is reported as
 ``insufficient_evidence``, never dropped. Every output is size-capped with an explicit ``truncated`` marker, and a failure

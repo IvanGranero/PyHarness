@@ -1163,8 +1163,8 @@ class LLMClient:
         """Mark the system prompt as an Anthropic prompt-cache breakpoint (AUD-08).
 
         The system prompt is identical across every call of a given task and prompt_version
-        (only the per-target graph/source in ``messages`` varies), so caching it is a pure win
-        for repeated scan calls: a logged run cached 0 of 3.68M Claude input tokens because
+        (only the data in ``messages`` varies), so caching it is a pure win
+        for repeated calls: a logged run cached 0 of 3.68M Claude input tokens because
         ``system`` was always sent as a plain string, which Anthropic never caches. Anthropic
         accepts ``system`` as a string or a list of content blocks; only the list form can carry
         ``cache_control``. An empty prompt is left as-is (nothing to cache)."""
@@ -1178,7 +1178,7 @@ class LLMClient:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """(request messages, plain copy for audit) with the prompt's ``CACHE_BREAKPOINT`` resolved.
 
-        The marker ends the prefix that is identical across one target's calls. Anthropic receives
+        The marker ends the prefix that is identical across a series of related calls. Anthropic receives
         the first user message as two blocks with ``cache_control`` on the prefix (the system prompt
         keeps its own breakpoint); every other provider receives the same text with the marker
         removed, so its automatic prefix cache sees identical leading bytes. Messages without the

@@ -79,11 +79,10 @@ async def agent_loop(
         call site). Retryable -> logged and retried unchanged.
       * attempts exhausted -> ``build_fallback(last_error)`` produces the
         same kind of degraded-but-well-formed result object the originals
-        returned (e.g. ``{"decision": "error", ...}`` /
-        ``Finding(status="unknown", needs_human_review=True, ...)``).
+        returned (e.g. ``{"decision": "error", ...}``).
 
     Nothing here decides *what* a step does -- that keeps this generic
-    enough to host a packet investigation, a review, or the exploit crafter/analyzer turn
+    enough to host any single-answer task or multi-step turn
     without losing any of their distinct side effects (tracing, JSON
     parsing, contract models), which stay in the caller-supplied ``step``.
     """

@@ -1,12 +1,9 @@
 """Structured application events shared by headless and interactive frontends.
 
-This is the single event schema every producer (scan progress, exploit
-progress, discovery tool calls, the agent-loop retry stream) emits directly.
-Earlier revisions had each domain define its own event type
-(``ProgressEvent``, ``ExploitProgress``'s payloads, ``AgentEvent``) with an
-adapter converting it to ``AppEvent`` at the boundary; those conversions are
-gone -- producers build ``AppEvent`` themselves, so a TUI, GUI, or audit-log
-sink gets one shape to render regardless of which phase emitted it.
+This is the single event schema every producer in an application (phase
+progress, tool calls, the agent-loop retry stream) emits directly, so a TUI,
+GUI, or audit-log sink gets one shape to render regardless of which phase
+emitted it.
 """
 
 from dataclasses import dataclass, field

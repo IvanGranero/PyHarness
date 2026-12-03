@@ -1,8 +1,8 @@
 """Adaptive tool-call budget for LLM agent loops (audit follow-up, 2026-10-12).
 
 Problem this solves: a fixed `max_tool_calls` ceiling
-is necessary for cost control, but it also means any finding that genuinely
-needs one more cross-file hop than the budget allows is silently missed. Simply removing the ceiling trades that for the opposite
+is necessary for cost control, but it also means any answer that genuinely
+needs one more lookup than the budget allows is silently missed. Simply removing the ceiling trades that for the opposite
 failure: nothing stops an agent from looping on near-identical tool calls forever.
 
 This budget keeps a *soft* starting ceiling (cost stays bounded in the common case) but
@@ -114,7 +114,6 @@ class AdaptiveToolBudget:
         (tool, arguments, output) information. Exposed so a caller that needs to
         distinguish *why* `decide` returned "finalize" (stagnation vs. hard-ceiling
         reached while still productive) can build an accurate message instead of a
-        generic one -- e.g. the exploit loop (packages/validation/src/codeanalyzer_validation/orchestrator.py)
-        reports a distinct "repeated identical payload/response" rationale only when
+        generic one -- e.g. report "the calls stopped returning anything new" only when
         this is True."""
         return self._last_round_was_stagnant

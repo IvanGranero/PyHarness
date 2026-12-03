@@ -8,7 +8,7 @@ from pyharness import outcomes
 
 logger = logging.getLogger(__name__)
 
-# Keys that identify a response envelope (a finding, a review verdict, a strategist decision).
+# Keys that identify a response envelope (a result object that states its outcome).
 _CORE_KEYS = frozenset({"decision", "status", "verdict"})
 # Keys of an answer that wraps items. An object holding items under one of them is preferred over any other one in the
 # same response: a stray example with a "status" must not replace the answer. An empty wrapper gets no preference.
