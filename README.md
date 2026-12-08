@@ -25,7 +25,7 @@ configuration and closes it with `await client.aclose()`). Replies are not strea
   JSONL transcripts reload history; treat transcript files as sensitive application data.
 - `Tool` supplies a name, description, JSON-schema parameters and a handler. Tools marked `mutating` require an
   approval callback and are never approved by default. `Limits` bounds tool calls, tool output and (`deadline_s`) wall-clock time: once it has passed, no further request or tool call is made and the model is asked for its final answer from the results so far. A request already in flight runs to its own timeout, and a failed request is not retried after the deadline (`DeadlineExceeded`).
-- Hosts can implement the `Provider` protocol or use `ScriptedModel`. Usage is emitted as an event when provided.
+- A model is anything with the `Model.generate_chat` method: `LLMClient` for a real provider, `ScriptedModel` for tests (it runs the same tool loop, so limits, deadlines and answer validation behave as in production). Usage is emitted as an event.
 - `pyharness.router`, `service`, `contracts`, `structured` and `tool_registry` also support existing integrations;
   configuration, prompts, keys, tier names and resource lifetimes belong to the host.
 
