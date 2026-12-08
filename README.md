@@ -1,6 +1,6 @@
 # PyHarness
 
-PyHarness is an alpha Python library for embedding tool-using agents in an application. The host supplies the provider, tools, approval policy and event loop. It does not need a database or a GUI.
+PyHarness is an alpha Python library for embedding tool-using agents in an application. The host supplies the model, tools, approval policy and event loop. It does not need a database or a GUI.
 
 ## Install and try
 
@@ -11,20 +11,21 @@ python -m pip install .
 python examples/scripted_agent.py
 ```
 
-The example runs offline and needs no credentials. It demonstrates a caller-supplied tool and a scripted provider.
-For a real model, `pyharness.providers.http.HTTPProvider` wraps an `LLMClient`; the host supplies credentials and
-configuration and must close the provider with `await provider.aclose()`. Its HTTP provider does not stream replies.
+The example runs offline and needs no credentials. It demonstrates a caller-supplied tool and a scripted model.
+For a real model, pass an `LLMClient` (Chat Completions, Responses or Anthropic Messages; the host supplies credentials and
+configuration and closes it with `await client.aclose()`). Replies are not streamed. A `Session` and a named prompt task
+(`pyharness.service`) run on the same client and the same tool loop, so retries, prompt caching, usage and audit logs apply to both.
 
 ## Embedding
 
-- Construct `Session(provider, tools, ...)` on the host's terms. Create `run()` or `send()` on a running event loop:
+- Construct `Session(model, tools, ...)` on the host's terms. Create `run()` or `send()` on a running event loop:
   the returned `AgentRun` is awaitable, an async event iterator and an async context manager. Exiting that context
   cancels unfinished work and waits for cleanup.
 - `run()` starts an isolated conversation; `send()` continues session history, with one turn at a time. Optional
   JSONL transcripts reload history; treat transcript files as sensitive application data.
 - `Tool` supplies a name, description, JSON-schema parameters and a handler. Tools marked `mutating` require an
   approval callback and are never approved by default. `Limits` bounds tool calls, tool output and (`deadline_s`) wall-clock time: once it has passed, no further request or tool call is made and the model is asked for its final answer from the results so far. A request already in flight runs to its own timeout, and a failed request is not retried after the deadline (`DeadlineExceeded`).
-- Hosts can implement the `Provider` protocol or use `ScriptedProvider`. Usage is emitted as an event when provided.
+- Hosts can implement the `Provider` protocol or use `ScriptedModel`. Usage is emitted as an event when provided.
 - `pyharness.router`, `service`, `contracts`, `structured` and `tool_registry` also support existing integrations;
   configuration, prompts, keys, tier names and resource lifetimes belong to the host.
 
@@ -60,8 +61,8 @@ A coding assistant that may only say "done" after the tests passed (`python exam
 import asyncio
 import json
 
-from pyharness import LoopHooks, ProviderCall, ProviderReply, Session, Tool
-from pyharness.providers.scripted import ScriptedProvider
+from pyharness import LoopHooks, Session, Tool
+from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
 
 
 def tests_have_passed(text, tool_actions):
@@ -79,16 +80,16 @@ async def main() -> None:
         parameters={"type": "object", "properties": {}, "required": []},
         handler=lambda: {"passed": True},
     )
-    provider = ScriptedProvider([
+    model = ScriptedModel([
         "Done, I fixed the bug.",
-        ProviderReply(calls=[ProviderCall("1", "run_tests", {})]),
+        ScriptedReply(calls=[ScriptedCall("1", "run_tests", {})]),
         "Done, and the tests pass.",
     ])
     hooks = LoopHooks(
         validate_answer=tests_have_passed,
         finish_notice="No more tool calls. Say what you changed and what is still unverified.",
     )
-    async with Session(provider, [run_tests], hooks=hooks).send("Fix the failing test.") as run:
+    async with Session(model, [run_tests], hooks=hooks).send("Fix the failing test.") as run:
         async for event in run:
             if event.kind == "answer_rejected":
                 print("sent back:", event.data["message"])

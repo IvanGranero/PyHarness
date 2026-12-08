@@ -2,8 +2,8 @@
 
 import asyncio
 
-from pyharness import ProviderCall, ProviderReply, Session, Tool
-from pyharness.providers.scripted import ScriptedProvider
+from pyharness import Session, Tool
+from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
 
 
 async def main() -> None:
@@ -17,11 +17,11 @@ async def main() -> None:
         },
         handler=lambda text: {"words": len(text.split())},
     )
-    provider = ScriptedProvider([
-        ProviderReply(calls=[ProviderCall("1", "count_words", {"text": "a small example"})]),
+    model = ScriptedModel([
+        ScriptedReply(calls=[ScriptedCall("1", "count_words", {"text": "a small example"})]),
         "The text has three words.",
     ])
-    result = await Session(provider, [tool]).run("Count the words.")
+    result = await Session(model, [tool]).run("Count the words.")
     assert '"words": 3' in result.tool_calls[0]["output"]
     print(result.text)
 

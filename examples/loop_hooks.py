@@ -3,8 +3,8 @@
 import asyncio
 import json
 
-from pyharness import LoopHooks, ProviderCall, ProviderReply, Session, Tool
-from pyharness.providers.scripted import ScriptedProvider
+from pyharness import LoopHooks, Session, Tool
+from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
 
 
 def tests_have_passed(text, tool_actions):
@@ -22,16 +22,16 @@ async def main() -> None:
         parameters={"type": "object", "properties": {}, "required": []},
         handler=lambda: {"passed": True},
     )
-    provider = ScriptedProvider([
+    model = ScriptedModel([
         "Done, I fixed the bug.",
-        ProviderReply(calls=[ProviderCall("1", "run_tests", {})]),
+        ScriptedReply(calls=[ScriptedCall("1", "run_tests", {})]),
         "Done, and the tests pass.",
     ])
     hooks = LoopHooks(
         validate_answer=tests_have_passed,
         finish_notice="No more tool calls. Say what you changed and what is still unverified.",
     )
-    async with Session(provider, [run_tests], hooks=hooks).send("Fix the failing test.") as run:
+    async with Session(model, [run_tests], hooks=hooks).send("Fix the failing test.") as run:
         async for event in run:
             if event.kind == "answer_rejected":
                 print("sent back:", event.data["message"])
