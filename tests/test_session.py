@@ -4,12 +4,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pyharness import Limits, ProviderCall, ProviderReply, Session, Tool
-from pyharness.providers.scripted import ScriptedProvider
+from pyharness import Limits, Session, Tool
+from pyharness.providers.scripted import ScriptedCall, ScriptedReply
+from pyharness.providers.scripted import ScriptedModel
 
 
 def call(name="inspect", arguments=None, call_id="call-1"):
-    return ProviderReply(calls=[ProviderCall(call_id, name, arguments or {})])
+    return ScriptedReply(calls=[ScriptedCall(call_id, name, arguments or {})])
 
 
 def tool(handler, *, mutating=False, cacheable=False):
@@ -25,7 +26,7 @@ def tool(handler, *, mutating=False, cacheable=False):
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_and_result(self):
-        session = Session(ScriptedProvider([call(), "finished"]), [tool(lambda: {"value": 7})])
+        session = Session(ScriptedModel([call(), "finished"]), [tool(lambda: {"value": 7})])
         result = await session.run("inspect")
         self.assertEqual(result.text, "finished")
         self.assertEqual(json.loads(result.tool_calls[0]["output"])["value"], 7)
@@ -33,7 +34,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_denial_never_calls_handler(self):
         called = []
         session = Session(
-            ScriptedProvider([call(), "denied"]),
+            ScriptedModel([call(), "denied"]),
             [tool(lambda: called.append(True), mutating=True)],
             approve=lambda name, arguments: False,
         )
@@ -43,11 +44,11 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mutating_tool_requires_approval_callback(self):
         with self.assertRaisesRegex(ValueError, "approve callback"):
-            Session(ScriptedProvider([]), [tool(lambda: None, mutating=True)])
+            Session(ScriptedModel([]), [tool(lambda: None, mutating=True)])
 
     async def test_unregistered_tool_and_invalid_arguments_do_not_execute(self):
         called = []
-        provider = ScriptedProvider([
+        provider = ScriptedModel([
             call(name="unknown"),
             call(arguments={"unexpected": "value"}, call_id="call-2"),
             "finished",
@@ -59,7 +60,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_output_is_bounded_and_marked(self):
         limits = Limits(tool_output_chars=100)
-        provider = ScriptedProvider([call(), "finished"])
+        provider = ScriptedModel([call(), "finished"])
         result = await Session(provider, [tool(lambda: "x" * 1000)], limits).run("inspect")
         output = result.tool_calls[0]["output"]
         self.assertLessEqual(len(output), limits.tool_output_chars)
@@ -67,7 +68,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_call_budget_requests_final_without_tools(self):
         called = []
-        provider = ScriptedProvider([call(), "finished"])
+        provider = ScriptedModel([call(), "finished"])
         result = await Session(
             provider,
             [tool(lambda: called.append(True))],
@@ -88,7 +89,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cleaned.set()
 
-        provider = ScriptedProvider([waiting, "recovered"])
+        provider = ScriptedModel([waiting, "recovered"])
         session = Session(provider, [])
         run = session.send("wait")
         await asyncio.wait_for(started.wait(), timeout=5)
@@ -112,9 +113,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 return {"value": value}
             return handler
 
-        first = Session(ScriptedProvider([call(), call(call_id="call-2"), "first"]),
+        first = Session(ScriptedModel([call(), call(call_id="call-2"), "first"]),
                         [tool(make_handler("first"), cacheable=True)])
-        second = Session(ScriptedProvider([call(), call(call_id="call-2"), "second"]),
+        second = Session(ScriptedModel([call(), call(call_id="call-2"), "second"]),
                          [tool(make_handler("second"), cacheable=True)])
         first_result, second_result = await asyncio.wait_for(
             asyncio.gather(first.run("inspect", label="shared"), second.run("inspect", label="shared")),
@@ -128,9 +129,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_transcript_reload_continues_history(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "history.jsonl"
-            first = Session(ScriptedProvider(["first response"]), [], transcript=path)
+            first = Session(ScriptedModel(["first response"]), [], transcript=path)
             await first.send("first question")
-            provider = ScriptedProvider(["second response"])
+            provider = ScriptedModel(["second response"])
             second = Session(provider, [], transcript=path)
             await second.send("second question")
             contents = [message.get("content") for message in provider.requests[0]["messages"]]
@@ -139,7 +140,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("second question", contents)
 
     async def test_provider_error_is_not_a_success(self):
-        session = Session(ScriptedProvider([RuntimeError("provider failed")]), [])
+        session = Session(ScriptedModel([RuntimeError("provider failed")]), [])
         run = session.run("test")
         with self.assertRaisesRegex(RuntimeError, "provider failed"):
             await run

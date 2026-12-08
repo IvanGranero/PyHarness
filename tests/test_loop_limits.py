@@ -7,18 +7,19 @@ import unittest
 
 import httpx
 
-from pyharness import Limits, ProviderCall, ProviderReply, Session, Tool, outcomes
+from pyharness import Limits, Session, Tool
+from pyharness.providers.scripted import ScriptedCall, ScriptedReply, outcomes
 from pyharness.agent_loop import agent_loop
 from pyharness.errors import DeadlineExceeded
 from pyharness.providers.client import LLMClient
-from pyharness.providers.scripted import ScriptedProvider
+from pyharness.providers.scripted import ScriptedModel
 from pyharness.tool_loop import (
     DEADLINE_NOTICE, MAX_RETRY_REPLIES, Reply, RetryRepliesExceeded, ToolCall, run_single_call, run_tool_loop,
 )
 
 
 def call(call_id="call-1", name="inspect"):
-    return ProviderReply(calls=[ProviderCall(call_id, name, {})])
+    return ScriptedReply(calls=[ScriptedCall(call_id, name, {})])
 
 
 def tool(handler):
@@ -96,7 +97,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             return {"value": 1}
 
-        provider = ScriptedProvider([call("call-1"), "final from results"])  # the 2nd request is the final one
+        provider = ScriptedModel([call("call-1"), "final from results"])  # the 2nd request is the final one
         session = Session(provider, [tool(slow)], Limits(deadline_s=0.05))
         result = await session.run("go")
         self.assertEqual(result.text, "final from results")
@@ -111,7 +112,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             return call()
 
-        provider = ScriptedProvider([slow_reply, "final"])
+        provider = ScriptedModel([slow_reply, "final"])
         session = Session(provider, [tool(lambda: ran.append(True))], Limits(deadline_s=0.05))
         result = await session.run("go")
         self.assertEqual(ran, [])
@@ -187,7 +188,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
 
 class ToolTextTests(unittest.IsolatedAsyncioTestCase):
     async def run_tool(self, returned, limits=Limits()):
-        provider = ScriptedProvider([call(), "done"])
+        provider = ScriptedModel([call(), "done"])
         result = await Session(provider, [tool(lambda: returned)], limits).run("go")
         return result.tool_calls[0]["output"]
 

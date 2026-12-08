@@ -1,10 +1,10 @@
 """Run conversations with a caller-supplied provider and tools on the caller's event loop.
 
-A host supplies a ``Provider`` (the model side: it only answers a message list), the ``Tool`` objects it authorizes and
-immutable ``Limits``. The session owns the rest: the ``AgentRuntime``, ``run_tool_loop`` and a private ``ToolRegistry``
-(allow-list, argument guards, per-turn cache, output caps with a ``truncated`` marker), plus approval of mutating tools,
-events, an optional transcript, optional compaction and optional ``LoopHooks``. It reads no configuration file, starts no event loop and owns no
-provider connection: the caller's loop and provider are borrowed.
+A host supplies a ``Model`` (``LLMClient`` for a real provider, ``ScriptedModel`` for tests; both run the one tool loop
+of ``pyharness.tool_loop``), the ``Tool`` objects it authorizes and immutable ``Limits``. The session owns the rest: a private
+``ToolRegistry`` (allow-list, argument guards, per-turn cache, output caps with a ``truncated`` marker), approval of
+mutating tools, events, an optional transcript, optional compaction and optional ``LoopHooks``. It reads no configuration
+file, starts no event loop and owns no model connection: the caller's loop and model are borrowed.
 
 ``run(prompt)`` is one isolated conversation. ``send(message)`` continues the session's own conversation. Both return an
 ``AgentRun``: await it for the ``RunResult``, iterate it for events, or use it as an async context manager.
@@ -17,15 +17,16 @@ import inspect
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 from pyharness import outcomes
+from pyharness.tool_dispatch import ToolHandler, invoke_tool_handler
 from pyharness.context import SUMMARY_PREFIX, SUMMARY_PROMPT, Compaction, estimate_tokens, split_for_compaction
 from pyharness.events import AgentRun, emit
-from pyharness.runtime import AgentRuntime
-from pyharness.tool_loop import LoopHooks, Reply, ToolCall, budget_notice, run_tool_loop
+from pyharness.tool_history import HistoryRecord
+from pyharness.tool_loop import LoopHooks
 from pyharness.tool_registry import TRUNCATED_OUTPUT, ToolRegistry
 from pyharness.transcript import Transcript
 
@@ -66,31 +67,25 @@ class Tool:
     mutating: bool = False
 
 
-@dataclass(frozen=True)
-class ProviderCall:
-    id: str
-    name: str
-    arguments: Mapping[str, Any]
+class Model(Protocol):
+    """The model side of a session. ``LLMClient`` and ``ScriptedModel`` implement it.
+
+    One call is one turn: the model sees ``preloaded_history`` (neutral records), ``user_prompt`` and the tools, runs
+    the tool loop (calling ``tool_handler``; ``can_dispatch`` is asked before every call) and returns the final text and
+    usage. ``model_settings`` carries ``max_tool_calls`` and ``deadline_s`` plus whatever the model understands. Executed
+    calls are appended to ``tool_trace`` also when the turn fails or is cancelled."""
+
+    async def generate_chat(
+        self, system_prompt: str, user_prompt: str, model_settings: Mapping[str, Any] | None = None,
+        context_id: str | None = None, tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_handler: ToolHandler | None = None, audit_metadata: Mapping[str, Any] | None = None,
+        preloaded_history: Sequence[HistoryRecord] | None = None, request_usage_callback: Callable[..., Any] | None = None,
+        tool_trace: list[dict[str, Any]] | None = None, hooks: LoopHooks | None = None,
+        can_dispatch: Callable[[], bool] | None = None,
+    ) -> tuple[str, Mapping[str, Any]]: ...
 
 
-@dataclass(frozen=True)
-class ProviderReply:
-    text: str = ""
-    calls: Sequence[ProviderCall] = ()
-    usage: Mapping[str, Any] | None = None
-    # Wire-format content a provider needs to see again verbatim (for example thinking blocks). JSON-compatible.
-    content: Any = None
-
-
-class Provider(Protocol):
-    async def reply(self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> ProviderReply:
-        """Answer the conversation. ``tools`` is empty when the session asks for the final answer.
-
-        A provider that streams reports each piece with ``pyharness.events.emit("text", text=...)`` and returns the whole
-        text in the reply; otherwise the session reports the reply text itself."""
-
-
-Approver = Callable[[str, Mapping[str, Any]], "bool | Awaitable[bool]"]
+Approver = Callable[[str, Mapping[str, Any]], bool | Awaitable[bool]]
 
 
 @dataclass
@@ -100,96 +95,42 @@ class RunResult:
     context_id: str = ""
 
 
-class _Adapter:
-    """The tool-loop adapter of a ``Provider``: keeps the message list and the wire-neutral round format."""
-
-    def __init__(self, provider: Provider, messages: list[dict[str, Any]], tools: Sequence[Mapping[str, Any]]) -> None:
-        self.provider, self.messages, self.tools = provider, messages, tools
-        self.content: Any = None  # the last reply's provider content
-
-    async def _ask(self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> ProviderReply:
-        emit("turn_start", messages=len(messages))
-        response = await self.provider.reply(messages, tools)
-        if response.text and not getattr(self.provider, "streams", False):
-            emit("text", text=response.text)
-        if response.usage:
-            emit("usage", **dict(response.usage))
-        self.content = response.content
-        return response
-
-    async def send(self, kwargs: Mapping[str, Any], remaining: int | None, ready: bool) -> ProviderReply:
-        messages = list(self.messages)
-        if remaining is not None:
-            messages.append({"role": "user", "content": budget_notice(remaining, ready)})
-        return await self._ask(messages, self.tools)
-
-    def interpret(self, response: ProviderReply) -> Reply:
-        calls = [ToolCall(call.id, call.name, dict(call.arguments), raw=call) for call in response.calls]
-        return Reply(text=response.text or "", calls=calls, raw=response)
-
-    def reject_reply(self) -> None:
-        return None
-
-    def assistant(self, text: str) -> dict[str, Any]:
-        message: dict[str, Any] = {"role": "assistant", "content": text}
-        if self.content is not None:
-            message["provider_content"] = self.content
-        return message
-
-    def append_round(self, reply: Reply, outputs: Sequence[str]) -> None:
-        message = self.assistant(reply.text)
-        message["tool_calls"] = [{"id": c.id, "name": c.name, "arguments": dict(c.arguments)} for c in reply.calls]
-        if len(outputs) < len(reply.raw.calls if reply.raw is not None else reply.calls):
-            message.pop("provider_content", None)  # it names calls that were not executed
-        self.messages.append(message)
-        for call, output in zip(reply.calls, outputs):
-            self.messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": output})
-
-    def append_feedback(self, reply: Reply, message: str) -> None:
-        # ``correction`` marks a user message the user did not write: compaction does not count it as a new turn.
-        self.messages.extend([self.assistant(reply.text), {"role": "user", "content": message, "correction": True}])
-
-    async def finalize(self, notice: str) -> tuple[str, ProviderReply]:
-        response = await self._ask([*self.messages, {"role": "user", "content": notice}], ())
-        return response.text or "", response
+def _records(messages: Sequence[Mapping[str, Any]]) -> list[HistoryRecord]:
+    """Session messages as the neutral history records a model serializes into its own wire format."""
+    records: list[HistoryRecord] = []
+    for message in messages:
+        role = message["role"]
+        if role == "tool":
+            records.append({"kind": "tool_result", "id": str(message["tool_call_id"]), "content": message["content"]})
+            continue
+        if message.get("content"):
+            records.append({"kind": "message", "role": role, "content": message["content"]})
+        records.extend({"kind": "tool_call", "id": str(call["id"]), "name": call["name"], "arguments": dict(call["arguments"])}
+                       for call in message.get("tool_calls") or ())
+    return records
 
 
-class _HarnessLLM:
-    """The ``llm`` object ``AgentRuntime`` calls: it runs the shared tool loop over one message list."""
-
-    tracker = None
-
-    def __init__(self, session: "Session", messages: list[dict[str, Any]], can_dispatch: Callable[[], bool]) -> None:
-        self.session, self.messages, self.can_dispatch = session, messages, can_dispatch
-
-    async def execute_task(self, *, context_id: str, tools: Sequence[Mapping[str, Any]], tool_handler: Callable[..., Any],
-                           tool_trace: list[dict[str, Any]] | None = None, **_: Any) -> str:
-        adapter = _Adapter(self.session.provider, self.messages, tools)
-        actions: list[dict[str, Any]] = []
-
-        async def invoke(name: str, arguments: Mapping[str, Any]) -> str:
-            refusal = await self.session._refusal(name, arguments)
-            emit("tool_start", name=name, arguments=dict(arguments))
-            if refusal is None:
-                result = tool_handler(name, dict(arguments))
-                output = await result if inspect.isawaitable(result) else result
-            else:
-                output = json.dumps({"error": refusal, "executed": False})
-            emit("tool_end", name=name, output=output)
-            return output
-
-        try:
-            text, _, _ = await run_tool_loop(
-                adapter, invoke=invoke, request_kwargs={}, round_kwargs=lambda effort: {},
-                round_effort_rejected=lambda exc, effort, answered: False,
-                max_tool_calls=self.session.limits.max_tool_calls, adaptive_budget=None, tool_actions=actions,
-                can_dispatch=self.can_dispatch, hooks=self.session.hooks,
-            )
-        finally:
-            if tool_trace is not None:
-                tool_trace.extend(actions)
-        self.messages.append(adapter.assistant(text))
-        return text
+def _turn_messages(prompt: str, trace: Sequence[Mapping[str, Any]], text: str | None,
+                   corrections: Sequence[tuple[str, str]] = ()) -> list[dict[str, Any]]:
+    """What a turn adds to the conversation: the prompt, each executed tool round, the answers the host's validator sent
+    back with its correction, and the answer (when there is one). A call that was skipped (budget or deadline) was never
+    part of the conversation and is left out. ``correction`` marks a user message the user did not write: compaction does
+    not count it as a new turn."""
+    messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+    rounds: dict[Any, list[Mapping[str, Any]]] = {}
+    for action in trace:
+        if action.get("executed", True) and action.get("output") is not None:
+            rounds.setdefault(action.get("turn", 0), []).append(action)
+    for actions in rounds.values():
+        messages.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": str(a["id"]), "name": a["name"], "arguments": dict(a["arguments"])} for a in actions]})
+        messages.extend({"role": "tool", "tool_call_id": str(a["id"]), "name": a["name"], "content": a["output"]}
+                        for a in actions)
+    for answer, problem in corrections:
+        messages.extend([{"role": "assistant", "content": answer}, {"role": "user", "content": problem, "correction": True}])
+    if text is not None:
+        messages.append({"role": "assistant", "content": text})
+    return messages
 
 
 def _string_length_guard(name: str, arguments: Mapping[str, Any], *, schemas: Mapping[str, Mapping[str, Any]]) -> None:
@@ -205,19 +146,21 @@ class Session:
 
     def __init__(
         self,
-        provider: Provider,
+        model: Model,
         tools: Sequence[Tool],
         limits: Limits = Limits(),
         *,
         system: str = "",
+        settings: Mapping[str, Any] | None = None,
         approve: Approver | None = None,
         transcript: str | Path | None = None,
         compaction: Compaction | None = None,
         hooks: LoopHooks | None = None,
     ) -> None:
-        self.provider = provider
+        self.model = model
         self.limits = copy.copy(limits)
         self.system = system
+        self.settings = dict(settings or {})
         self.approve = approve
         self.compaction = compaction
         self.hooks = hooks
@@ -251,7 +194,9 @@ class Session:
         emit("approval", name=name, approved=approved is True)
         return None if approved is True else f"The user did not approve this '{name}' call."
 
-    async def _converse(self, messages: list[dict[str, Any]], label: str) -> RunResult:
+    async def _converse(self, prior: Sequence[Mapping[str, Any]], prompt: str, label: str) -> tuple[RunResult, list[dict[str, Any]]]:
+        """One turn over ``prior``. Returns the result and what the turn adds to the conversation, which is kept also
+        when the turn fails (it then rides on the raised exception as ``added``)."""
         schemas = {d["name"]: d["parameters"] for d in self._definitions}
         registry = ToolRegistry(
             self._definitions, self._handlers,
@@ -261,19 +206,55 @@ class Session:
         )
         registry.cacheable_tools = self._cacheable
         context_id = f"{label}-{uuid.uuid4().hex[:8]}"
-        runtime = AgentRuntime(_HarnessLLM(self, messages, registry.can_dispatch), registry)
         trace: list[dict[str, Any]] = []
-        with registry.evidence_session(), outcomes.deadline_scope(self.limits.deadline_s):
-            text = await runtime.execute("harness", {}, context_id, tool_trace=trace)
-        return RunResult(text=text, tool_calls=trace, context_id=context_id)
 
-    def _system_messages(self) -> list[dict[str, Any]]:
-        return [{"role": "system", "content": self.system}] if self.system else []
+        async def handler(name: str, arguments: Mapping[str, Any]) -> str:
+            refusal = await self._refusal(name, arguments)
+            emit("tool_start", name=name, arguments=dict(arguments))
+            if refusal is None:
+                output = await invoke_tool_handler(registry.call, name, dict(arguments))
+            else:
+                output = json.dumps({"error": refusal, "executed": False})
+            emit("tool_end", name=name, output=output)
+            return output
+
+        corrections: list[tuple[str, str]] = []
+        hooks = self.hooks
+        if hooks is not None and hooks.validate_answer is not None:
+            validate = hooks.validate_answer
+
+            async def recording(answer: str, actions: Sequence[Mapping[str, Any]]) -> str | None:
+                problem = validate(answer, actions)
+                problem = await problem if inspect.isawaitable(problem) else problem
+                if isinstance(problem, str) and problem:
+                    corrections.append((answer, problem))
+                return problem
+
+            hooks = replace(hooks, validate_answer=recording)
+        settings = {**self.settings, "max_tool_calls": self.limits.max_tool_calls}
+        if self.limits.deadline_s is not None:
+            settings["deadline_s"] = self.limits.deadline_s
+        emit("turn_start", messages=len(prior) + 1)
+        text: str | None = None
+        try:
+            with registry.evidence_session(), outcomes.track_context(context_id):
+                text, usage = await self.model.generate_chat(
+                    self.system, prompt, settings, context_id, tools=self._definitions, tool_handler=handler,
+                    preloaded_history=_records(prior), tool_trace=trace, hooks=hooks, can_dispatch=registry.can_dispatch,
+                )
+        except BaseException as exc:
+            exc.added = _turn_messages(prompt, trace, None, corrections)  # type: ignore[attr-defined]
+            raise
+        if usage:
+            emit("usage", **dict(usage))
+        emit("text", text=text)
+        return RunResult(text=text, tool_calls=trace, context_id=context_id), _turn_messages(prompt, trace, text, corrections)
 
     def run(self, prompt: str, *, label: str = "session") -> AgentRun:
         """One isolated conversation. Cancellation propagates and always releases the conversation scope."""
-        messages = [*self._system_messages(), {"role": "user", "content": prompt}]
-        return AgentRun(lambda: self._converse(messages, label))
+        async def turn() -> RunResult:
+            return (await self._converse([], prompt, label))[0]
+        return AgentRun(turn)
 
     async def _compact(self) -> None:
         if self.compaction is None or estimate_tokens(self._history) <= self.compaction.max_tokens:
@@ -282,14 +263,13 @@ class Session:
         if keep == 0:
             return
         before = estimate_tokens(self._history)
-        reply = await self.provider.reply(
-            [*self._system_messages(), *self._history[:keep], {"role": "user", "content": SUMMARY_PROMPT}], ()
-        )
-        if not reply.text.strip():
-            emit("compaction", compacted=False, reason="the provider returned no summary", tokens=before)
+        summary_text, _ = await self.model.generate_chat(
+            self.system, SUMMARY_PROMPT, {"max_tool_calls": 0}, None, preloaded_history=_records(self._history[:keep]))
+        if not summary_text.strip():
+            emit("compaction", compacted=False, reason="the model returned no summary", tokens=before)
             return
         kept = self._history[keep:]
-        summary = {"role": "user", "content": SUMMARY_PREFIX + reply.text}
+        summary = {"role": "user", "content": SUMMARY_PREFIX + summary_text}
         # Two user messages in a row are refused by some providers: acknowledge the summary.
         self._history = [summary, {"role": "assistant", "content": "Understood."}, *kept]
         if self._transcript:
@@ -306,16 +286,17 @@ class Session:
 
         async def turn() -> RunResult:
             await self._compact()
-            system = self._system_messages()
-            messages = [*system, *self._history, {"role": "user", "content": message}]
-            start = len(system) + len(self._history)
             try:
-                return await self._converse(messages, label)
+                result, added = await self._converse(self._history, message, label)
+            except BaseException as exc:
+                added = getattr(exc, "added", [{"role": "user", "content": message}])
+                raise
             finally:
-                added = messages[start:]
-                self._history.extend(added)
-                if self._transcript:
-                    self._transcript.append(added)
+                if "added" in locals():
+                    self._history.extend(added)
+                    if self._transcript:
+                        self._transcript.append(added)
+            return result
 
         run = AgentRun(turn)
         run._task.add_done_callback(lambda _: setattr(self, "_sending", False))

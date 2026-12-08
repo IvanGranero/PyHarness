@@ -12,7 +12,7 @@ from pyharness import LoopHooks, Session, Tool
 from pyharness.context import split_for_compaction
 from pyharness.prompts import PromptCatalog
 from pyharness.providers.client import LLMClient
-from pyharness.providers.scripted import ScriptedProvider
+from pyharness.providers.scripted import ScriptedModel
 from pyharness.router import TieredLLMService
 from pyharness.runtime import AgentRuntime
 from pyharness.service import LLMService
@@ -114,7 +114,7 @@ class SessionHooks(unittest.IsolatedAsyncioTestCase):
     async def test_the_correction_is_in_the_events_history_and_transcript(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "t.jsonl"
-            session = Session(ScriptedProvider(["bad", "good"]), [tool()], transcript=path,
+            session = Session(ScriptedModel(["bad", "good"]), [tool()], transcript=path,
                               hooks=LoopHooks(validate_answer=only_good))
             async with session.send("go") as run:
                 events = [event async for event in run]
@@ -123,7 +123,7 @@ class SessionHooks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rejected, [{"repair": 1, "limit": 2, "message": "fix it"}])
             contents = [message["content"] for message in session.history]
             self.assertEqual(contents, ["go", "bad", "fix it", "good"])
-            reloaded = Session(ScriptedProvider([]), [tool()], transcript=path)
+            reloaded = Session(ScriptedModel([]), [tool()], transcript=path)
             self.assertEqual(reloaded.history, session.history)
             # compaction does not count the correction as a user turn
             self.assertEqual(split_for_compaction(session.history + [{"role": "user", "content": "next"}], 1), 4)
@@ -138,7 +138,7 @@ class SessionHooks(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "t.jsonl"
-            session = Session(ScriptedProvider(["bad"]), [tool()], transcript=path,
+            session = Session(ScriptedModel(["bad"]), [tool()], transcript=path,
                               hooks=LoopHooks(validate_answer=hang))
             run = session.send("go")
             await started.wait()
@@ -157,7 +157,7 @@ class SessionHooks(unittest.IsolatedAsyncioTestCase):
                 return None if text.endswith("good") else f"fix {name}"
             return validate
 
-        sessions = {name: Session(ScriptedProvider([f"{name} bad", f"{name} good"]), [tool()],
+        sessions = {name: Session(ScriptedModel([f"{name} bad", f"{name} good"]), [tool()],
                                   hooks=LoopHooks(validate_answer=validator(name))) for name in seen}
         await asyncio.gather(*(session.send("go") for session in sessions.values()))
         for name, session in sessions.items():

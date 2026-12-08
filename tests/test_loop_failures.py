@@ -4,13 +4,14 @@ import asyncio
 import json
 import unittest
 
-from pyharness import Limits, ProviderCall, ProviderReply, Session, Tool
-from pyharness.providers.scripted import ScriptedProvider
+from pyharness import Limits, Session, Tool
+from pyharness.providers.scripted import ScriptedCall, ScriptedReply
+from pyharness.providers.scripted import ScriptedModel
 from pyharness.tool_loop import OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_NOTICE
 
 
 def call(name="inspect", arguments=None, call_id="call-1"):
-    return ProviderReply(calls=[ProviderCall(call_id, name, arguments if arguments is not None else {})])
+    return ScriptedReply(calls=[ScriptedCall(call_id, name, arguments if arguments is not None else {})])
 
 
 def tool(handler, properties=None, required=()):
@@ -21,7 +22,7 @@ def tool(handler, properties=None, required=()):
 class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_tool_is_refused_and_the_loop_continues(self):
         ran = []
-        provider = ScriptedProvider([call("does_not_exist"), "carried on"])
+        provider = ScriptedModel([call("does_not_exist"), "carried on"])
         result = await Session(provider, [tool(lambda: ran.append(1))]).run("go")
         self.assertEqual((ran, result.text), ([], "carried on"))
         self.assertIn("error", json.loads(result.tool_calls[0]["output"]))
@@ -30,14 +31,14 @@ class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
         ran = []
         for arguments in ({"surprise": 1}, {"count": "three"}, {}):
             ran.clear()
-            provider = ScriptedProvider([call(arguments=arguments), "answer"])
+            provider = ScriptedModel([call(arguments=arguments), "answer"])
             session = Session(provider, [tool(lambda count: ran.append(count), {"count": {"type": "integer"}}, ["count"])])
             result = await session.run("go")
             self.assertEqual((ran, result.text), ([], "answer"), arguments)
             self.assertIn("error", json.loads(result.tool_calls[0]["output"]), arguments)
 
     async def test_endless_tool_calls_end_at_the_budget_with_a_final_request_without_tools(self):
-        provider = ScriptedProvider([call(call_id=f"c{n}") for n in range(2)] + ["final"])
+        provider = ScriptedModel([call(call_id=f"c{n}") for n in range(2)] + ["final"])
         result = await Session(provider, [tool(lambda: {"ok": True})], Limits(max_tool_calls=2)).run("go")
         self.assertEqual(result.text, "final")
         self.assertEqual(len(result.tool_calls), 2)
@@ -46,14 +47,14 @@ class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_calls_beyond_the_budget_in_one_turn_are_answered_not_run(self):
         ran = []
-        batch = ProviderReply(calls=[ProviderCall(f"c{n}", "inspect", {}) for n in range(4)])
-        provider = ScriptedProvider([batch, "final"])
+        batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "inspect", {}) for n in range(4)])
+        provider = ScriptedModel([batch, "final"])
         result = await Session(provider, [tool(lambda: ran.append(1))], Limits(max_tool_calls=2)).run("go")
         self.assertEqual(len(ran), 2)
         self.assertEqual([action["executed"] for action in result.tool_calls], [True, True, False, False])
 
     async def test_output_budget_ends_the_loop_with_its_own_notice(self):
-        provider = ScriptedProvider([call(call_id="c1"), "final"])
+        provider = ScriptedModel([call(call_id="c1"), "final"])
         limits = Limits(max_tool_calls=5, tool_output_chars=400, conversation_tool_chars=len('{"truncated":true}') + 5)
         result = await Session(provider, [tool(lambda: "x" * 5000)], limits).run("go")
         self.assertEqual(result.text, "final")
@@ -61,7 +62,7 @@ class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(result.tool_calls[0]["output"])["truncated"])
 
     async def test_a_large_result_is_cut_with_a_marker_not_silently(self):
-        provider = ScriptedProvider([call(), "done"])
+        provider = ScriptedModel([call(), "done"])
         result = await Session(provider, [tool(lambda: "y" * 100000)], Limits(tool_output_chars=1000)).run("go")
         output = json.loads(result.tool_calls[0]["output"])
         self.assertTrue(output["truncated"])
@@ -73,13 +74,13 @@ class FailingPartsTests(unittest.IsolatedAsyncioTestCase):
         def broken():
             raise RuntimeError("disk on fire")
 
-        provider = ScriptedProvider([call(), "recovered"])
+        provider = ScriptedModel([call(), "recovered"])
         result = await Session(provider, [tool(broken)]).run("go")
         self.assertEqual(result.text, "recovered")
         self.assertIn("disk on fire", json.loads(result.tool_calls[0]["output"])["error"])
 
     async def test_a_provider_failure_ends_the_run_and_keeps_the_finished_calls(self):
-        provider = ScriptedProvider([call(), ConnectionError("network down")])
+        provider = ScriptedModel([call(), ConnectionError("network down")])
         session = Session(provider, [tool(lambda: {"ok": 1})])
         run = session.run("go")
         with self.assertRaises(ConnectionError):
@@ -94,7 +95,7 @@ class FailingPartsTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.sleep(60)
 
-        session = Session(ScriptedProvider([call(), "never"]), [tool(hang)])
+        session = Session(ScriptedModel([call(), "never"]), [tool(hang)])
         run = session.run("go")
         await started.wait()
         run.cancel()
@@ -102,7 +103,7 @@ class FailingPartsTests(unittest.IsolatedAsyncioTestCase):
             await run
         self.assertEqual([event.kind async for event in run][-1], "cancelled")
         # The session still works after a cancelled run.
-        again = await Session(ScriptedProvider(["fine"]), [tool(lambda: None)]).run("go")
+        again = await Session(ScriptedModel(["fine"]), [tool(lambda: None)]).run("go")
         self.assertEqual(again.text, "fine")
 
     async def test_cancelled_send_keeps_the_message_in_history(self):
@@ -112,7 +113,7 @@ class FailingPartsTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.sleep(60)
 
-        session = Session(ScriptedProvider([call()]), [tool(hang)])
+        session = Session(ScriptedModel([call()]), [tool(hang)])
         run = session.send("first")
         await started.wait()
         run.cancel()

@@ -25,16 +25,16 @@ from pyharness.capabilities import DEFAULT_CAPABILITIES, REASONING_LEVELS, Model
 from pyharness.audit import AuditStore
 from pyharness.tool_loop import LoopHooks, run_single_call, run_tool_loop
 from pyharness.providers import wire
+from pyharness.tool_dispatch import ToolHandler, invoke_tool_handler
 from pyharness.providers.wire import (
     ChatMessage, ToolDefinition,
-    EmptyLLMResponseError, RequestOptions, _AnthropicLoop, _ChatLoop, _InvalidToolArguments, _ResponsesLoop,
+    EmptyLLMResponseError, RequestOptions, _AnthropicLoop, _ChatLoop, _ResponsesLoop,
     _is_anthropic_messages_style,
 )
 from pyharness.tool_history import HistoryRecord, normalize_history
 
 logger = logging.getLogger(__name__)
 
-ToolHandler = Callable[[str, Mapping[str, Any]], str | Awaitable[str]]
 UsageCallback = Callable[[Mapping[str, Any], float], None | Awaitable[None]]
 
 REASONING_DISABLED_WITH_TOOLS = "reasoning_disabled_with_tools"
@@ -595,27 +595,6 @@ class LLMClient:
 
 
 
-    @staticmethod
-    async def _invoke_tool_handler(handler: ToolHandler, name: str, arguments: Mapping[str, Any]) -> str:
-        if isinstance(arguments, _InvalidToolArguments):
-            # Running the handler with {} turns a malformed call into a misleading "missing arguments"
-            # result and burns a budget slot; report the parse failure to the model instead.
-            return json.dumps({
-                "error": f"Tool '{name}' was not executed: its arguments were not a valid JSON object. "
-                         "Re-issue the call with a complete JSON object.",
-                "executed": False,
-            })
-        try:
-            # Sync handlers do file and graph I/O: run them in worker threads so the calls the
-            # model batches in one turn (asyncio.gather below) really overlap.
-            output = await asyncio.to_thread(handler, name, arguments)
-            if inspect.isawaitable(output):
-                output = await output
-            return output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
-        except Exception as exc:
-            logger.exception("Tool '%s' failed", name)
-            return json.dumps({"error": f"Tool '{name}' failed: {exc}"})
-
     async def _await_request_gates(self) -> None:
         """Wait for the host's rate-limit gate and pause switch before every provider request."""
         for name in ("request_gate", "pause_waiter"):
@@ -1076,10 +1055,12 @@ class LLMClient:
         request_usage_callback: Callable[[Mapping[str, Any]], Any] | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
+        can_dispatch: Callable[[], bool] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Run one chat task. ``tool_trace``, when given, receives every executed tool call
         (name, arguments, output) -- also when the run is cancelled or fails part-way. ``hooks`` apply to the tool loop;
-        a task without tools, or with ``single_tool_call``, has no loop and ignores them."""
+        a task without tools, or with ``single_tool_call``, has no loop and ignores them. ``can_dispatch``, when given,
+        is asked before every tool call: a host whose tools share a hard output budget stops the loop through it."""
         settings = model_settings or {}
         client, client_key = self._next_client()
         single_tool_call = bool(settings.get("single_tool_call"))
@@ -1140,7 +1121,7 @@ class LLMClient:
                 else:
                     adapter = _ChatLoop(self, client, messages, tool_specs, request_kwargs, client_key, round_timeout)
                 def invoke(name: str, arguments: Mapping[str, Any]) -> Awaitable[str]:
-                    return self._invoke_tool_handler(tool_handler, name, arguments)
+                    return invoke_tool_handler(tool_handler, name, arguments)
 
                 if single:
                     text, response_obj, tool_actions = await run_single_call(
@@ -1157,6 +1138,7 @@ class LLMClient:
                         adaptive_budget=adaptive_budget,
                         tool_actions=tool_actions,
                         round_effort=settings.get("tool_round_effort"),
+                        can_dispatch=can_dispatch,
                         hooks=hooks,
                     )
             else:

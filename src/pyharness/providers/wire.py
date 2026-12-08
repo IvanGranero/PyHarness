@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from pyharness import outcomes, structured
 from pyharness.prompts import CACHE_BREAKPOINT
+from pyharness.tool_dispatch import InvalidToolArguments
 from pyharness.tool_history import HistoryRecord, normalize_history
 from pyharness.tool_loop import Reply, ToolCall, budget_notice
 
@@ -315,7 +316,7 @@ def safe_json_loads(raw: str | None) -> dict[str, Any]:
     if isinstance(parsed, dict):
         return parsed
     logger.warning("Tool call arguments were not a valid JSON object (%d chars): %.200r", len(raw), raw)
-    return _InvalidToolArguments(str(raw))
+    return InvalidToolArguments(str(raw))
 
 
 def _spec_parameters(tool_specs: Sequence[Mapping[str, Any]]) -> dict[str, set[str] | None]:
@@ -429,13 +430,6 @@ def recover_textual_tool_calls(content: Any, tool_specs: Sequence[Mapping[str, A
         return [{"id": "text-call-python-0", "type": "function",
                  "function": {"name": name, "arguments": json.dumps(arguments)}}]
     return []
-
-
-class _InvalidToolArguments(dict):
-    """Marks tool-call arguments that were not a JSON object; the raw text is kept for the audit trail."""
-
-    def __init__(self, raw: str):
-        super().__init__({"invalid_json_arguments": raw[:2000]})
 
 
 class EmptyLLMResponseError(RuntimeError):
