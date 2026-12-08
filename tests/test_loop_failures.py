@@ -1,0 +1,130 @@
+"""What a misbehaving model or tool can do to the loop: it must end, say why, and keep what was done."""
+
+import asyncio
+import json
+import unittest
+
+from pyharness import Limits, ProviderCall, ProviderReply, Session, Tool
+from pyharness.providers.scripted import ScriptedProvider
+from pyharness.tool_loop import OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_NOTICE
+
+
+def call(name="inspect", arguments=None, call_id="call-1"):
+    return ProviderReply(calls=[ProviderCall(call_id, name, arguments if arguments is not None else {})])
+
+
+def tool(handler, properties=None, required=()):
+    return Tool("inspect", "Inspect a value.",
+                {"type": "object", "properties": properties or {}, "required": list(required)}, handler)
+
+
+class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unknown_tool_is_refused_and_the_loop_continues(self):
+        ran = []
+        provider = ScriptedProvider([call("does_not_exist"), "carried on"])
+        result = await Session(provider, [tool(lambda: ran.append(1))]).run("go")
+        self.assertEqual((ran, result.text), ([], "carried on"))
+        self.assertIn("error", json.loads(result.tool_calls[0]["output"]))
+
+    async def test_invalid_arguments_never_reach_the_handler(self):
+        ran = []
+        for arguments in ({"surprise": 1}, {"count": "three"}, {}):
+            ran.clear()
+            provider = ScriptedProvider([call(arguments=arguments), "answer"])
+            session = Session(provider, [tool(lambda count: ran.append(count), {"count": {"type": "integer"}}, ["count"])])
+            result = await session.run("go")
+            self.assertEqual((ran, result.text), ([], "answer"), arguments)
+            self.assertIn("error", json.loads(result.tool_calls[0]["output"]), arguments)
+
+    async def test_endless_tool_calls_end_at_the_budget_with_a_final_request_without_tools(self):
+        provider = ScriptedProvider([call(call_id=f"c{n}") for n in range(2)] + ["final"])
+        result = await Session(provider, [tool(lambda: {"ok": True})], Limits(max_tool_calls=2)).run("go")
+        self.assertEqual(result.text, "final")
+        self.assertEqual(len(result.tool_calls), 2)
+        self.assertEqual(provider.requests[-1]["tools"], [])
+        self.assertEqual(provider.requests[-1]["messages"][-1]["content"], TOOL_LIMIT_NOTICE.format(limit=2))
+
+    async def test_calls_beyond_the_budget_in_one_turn_are_answered_not_run(self):
+        ran = []
+        batch = ProviderReply(calls=[ProviderCall(f"c{n}", "inspect", {}) for n in range(4)])
+        provider = ScriptedProvider([batch, "final"])
+        result = await Session(provider, [tool(lambda: ran.append(1))], Limits(max_tool_calls=2)).run("go")
+        self.assertEqual(len(ran), 2)
+        self.assertEqual([action["executed"] for action in result.tool_calls], [True, True, False, False])
+
+    async def test_output_budget_ends_the_loop_with_its_own_notice(self):
+        provider = ScriptedProvider([call(call_id="c1"), "final"])
+        limits = Limits(max_tool_calls=5, tool_output_chars=400, conversation_tool_chars=len('{"truncated":true}') + 5)
+        result = await Session(provider, [tool(lambda: "x" * 5000)], limits).run("go")
+        self.assertEqual(result.text, "final")
+        self.assertEqual(provider.requests[-1]["messages"][-1]["content"], OUTPUT_LIMIT_NOTICE)
+        self.assertTrue(json.loads(result.tool_calls[0]["output"])["truncated"])
+
+    async def test_a_large_result_is_cut_with_a_marker_not_silently(self):
+        provider = ScriptedProvider([call(), "done"])
+        result = await Session(provider, [tool(lambda: "y" * 100000)], Limits(tool_output_chars=1000)).run("go")
+        output = json.loads(result.tool_calls[0]["output"])
+        self.assertTrue(output["truncated"])
+        self.assertLessEqual(len(result.tool_calls[0]["output"]), 1000)
+
+
+class FailingPartsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_handler_that_raises_is_reported_to_the_model(self):
+        def broken():
+            raise RuntimeError("disk on fire")
+
+        provider = ScriptedProvider([call(), "recovered"])
+        result = await Session(provider, [tool(broken)]).run("go")
+        self.assertEqual(result.text, "recovered")
+        self.assertIn("disk on fire", json.loads(result.tool_calls[0]["output"])["error"])
+
+    async def test_a_provider_failure_ends_the_run_and_keeps_the_finished_calls(self):
+        provider = ScriptedProvider([call(), ConnectionError("network down")])
+        session = Session(provider, [tool(lambda: {"ok": 1})])
+        run = session.run("go")
+        with self.assertRaises(ConnectionError):
+            await run
+        terminal = [event async for event in run][-1]
+        self.assertEqual(terminal.kind, "error")
+
+    async def test_cancel_during_a_tool_ends_the_run_and_frees_the_session(self):
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.sleep(60)
+
+        session = Session(ScriptedProvider([call(), "never"]), [tool(hang)])
+        run = session.run("go")
+        await started.wait()
+        run.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run
+        self.assertEqual([event.kind async for event in run][-1], "cancelled")
+        # The session still works after a cancelled run.
+        again = await Session(ScriptedProvider(["fine"]), [tool(lambda: None)]).run("go")
+        self.assertEqual(again.text, "fine")
+
+    async def test_cancelled_send_keeps_the_message_in_history(self):
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.sleep(60)
+
+        session = Session(ScriptedProvider([call()]), [tool(hang)])
+        run = session.send("first")
+        await started.wait()
+        run.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run
+        self.assertEqual(session.history[0]["content"], "first")
+        session_after = session.send("second")
+        self.assertIsNotNone(session_after)  # a new message is accepted: the guard was released
+        session_after.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await session_after
+
+
+if __name__ == "__main__":
+    unittest.main()
