@@ -37,8 +37,9 @@ class Wire:
 
 
 def service(wire):
-    return LLMService(api_key="k", model_name="m", deployment="m", base_url="http://example.invalid",
-                      pricing=TokenPricing(), prompts=PROMPTS, transport=wire.transport)
+    client = LLMClient(api_key="k", model_name="m", deployment="m", base_url="http://example.invalid",
+                       transport=wire.transport)
+    return LLMService(client, "m", pricing=TokenPricing(), prompts=PROMPTS)
 
 
 class Registry:

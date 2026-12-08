@@ -10,7 +10,8 @@ from typing import Any, Awaitable, Callable
 from pyharness import outcomes
 from pyharness.capabilities import DEFAULT_CAPABILITIES, ModelCapabilities, effective_settings
 from pyharness.prompts import CACHE_BREAKPOINT, PromptCatalog
-from pyharness.providers.client import LLMClient, ToolDefinition, ToolHandler, UsageCallback
+from pyharness.harness import Model
+from pyharness.providers.client import ToolDefinition, ToolHandler, UsageCallback
 from pyharness.structured import SchemaRegistry
 from pyharness.tool_loop import LoopHooks
 from pyharness.tool_history import HistoryRecord
@@ -26,42 +27,22 @@ class LLMService:
 
     def __init__(
         self,
-        api_key: str,
+        model: Model,
         model_name: str,
-        deployment: str,
-        base_url: str,
         pricing: TokenPricing,
         prompts: PromptCatalog,
         schemas: SchemaRegistry | None = None,
-        audit_dir: str | None = None,
         audit_tags: Mapping[str, str] | None = None,
-        transport: Any = None,
-        api_version: str = "",
-        api_style: str = "chat_completions",
         usage_listener: UsageCallback | None = None,
         tracker: TokenTracker | None = None,
         tier: str = "",
-        vertex_project_id: str = "",
-        vertex_region: str = "",
         capabilities: ModelCapabilities | None = None,
-        sticky_session_instance: str = "",
     ) -> None:
+        """``model`` is the one core entry (``generate_chat``): an ``LLMClient`` for a real provider or a
+        ``ScriptedModel``. The service owns it from here on: ``aclose`` closes it, and the pause waiter and request gate
+        are forwarded to it when it has them (``LLMClient`` does). ``model_name`` is what usage and cost are filed under."""
         self.capabilities = capabilities or DEFAULT_CAPABILITIES
-        self.client = LLMClient(
-            api_key=api_key,
-            model_name=model_name,
-            deployment=deployment,
-            base_url=base_url,
-            api_version=api_version,
-            api_style=api_style,
-            vertex_project_id=vertex_project_id,
-            vertex_region=vertex_region,
-            request_timeout=self.capabilities.timeout_s,
-            capabilities=self.capabilities,
-            sticky_session_instance=sticky_session_instance,
-            audit_log_dir=audit_dir,
-            transport=transport,
-        )
+        self.model = model
         self.schemas = schemas or SchemaRegistry()
         self.audit_tags = dict(audit_tags or {})
         self.prompts = self._load_prompts(prompts)
@@ -73,7 +54,9 @@ class LLMService:
         self.audit_context_id: str | None = None
 
     async def aclose(self) -> None:
-        await self.client.aclose()
+        close = getattr(self.model, "aclose", None)
+        if close is not None:
+            await close()
 
     def _load_prompts(self, prompts: PromptCatalog) -> dict[str, dict[str, Any]]:
         """Load task templates and model defaults; fail at construction, never later as "task not found"."""
@@ -128,7 +111,7 @@ class LLMService:
         start_time = time.time()
         logger.debug(
             "LLM Service (%s): Executing async task '%s'",
-            self.client.model_name,
+            self.model_name,
             task_name,
         )
         # Filled in while requests complete; the audit record is written after the last one, so it carries the totals.
@@ -173,7 +156,7 @@ class LLMService:
                         await callback_result
 
         try:
-            result_text, usage_dict = await self.client.generate_chat(
+            result_text, usage_dict = await self.model.generate_chat(
                 system_prompt,
                 user_prompt,
                 settings,
@@ -192,7 +175,7 @@ class LLMService:
         elapsed = time.time() - start_time
         logger.debug(
             "LLM Service (%s): Task '%s' completed in %.2fs",
-            self.client.model_name,
+            self.model_name,
             task_name,
             elapsed,
         )
@@ -216,10 +199,14 @@ class LLMService:
         self, waiter: Callable[[], Awaitable[None]] | None
     ) -> None:
         """Forward the application pause gate to provider-request boundaries."""
-        self.client.set_pause_waiter(waiter)
+        set_waiter = getattr(self.model, "set_pause_waiter", None)
+        if set_waiter is not None:
+            set_waiter(waiter)
 
     def set_request_gate(
         self, gate: Callable[[], Awaitable[None]] | None
     ) -> None:
         """Forward the usage-budget gate to provider-request boundaries."""
-        self.client.set_request_gate(gate)
+        set_gate = getattr(self.model, "set_request_gate", None)
+        if set_gate is not None:
+            set_gate(gate)
