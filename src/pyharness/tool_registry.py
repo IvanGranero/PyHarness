@@ -13,7 +13,6 @@ domain needs:
 The host supplies the catalog, handlers, guards and tool policy. The registry does not sandbox handlers.
 """
 
-import ast
 import asyncio
 import inspect
 import json
@@ -276,16 +275,13 @@ class ToolRegistry:
     def _finish(self, name, arguments, result, cache, cache_key) -> str:
         """Serialize, bound, cache and audit one tool result (shared by sync and awaited handlers)."""
         if isinstance(result, str):
+            # Text is delivered as the handler wrote it. Only JSON is re-serialized (for ``present``); the text is never
+            # evaluated as a Python literal, which rewrote evidence and parsed very large outputs for nothing.
             try:
-                data = ast.literal_eval(result)
-            except (ValueError, SyntaxError):
-                try:
-                    data = json.loads(result)
-                except (TypeError, ValueError):
-                    data = None
-                output = result if data is None else json.dumps(self.present(name, data), ensure_ascii=False)
-            else:
-                output = json.dumps(self.present(name, data), ensure_ascii=False)
+                data = json.loads(result)
+            except (TypeError, ValueError, RecursionError):  # not JSON, or nested too deeply to parse
+                data = None
+            output = result if data is None else json.dumps(self.present(name, data), ensure_ascii=False)
         else:
             output = json.dumps(self.present(name, result), ensure_ascii=False)
         output = self._bound_output(name, output)

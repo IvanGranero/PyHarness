@@ -23,7 +23,7 @@ configuration and must close the provider with `await provider.aclose()`. Its HT
 - `run()` starts an isolated conversation; `send()` continues session history, with one turn at a time. Optional
   JSONL transcripts reload history; treat transcript files as sensitive application data.
 - `Tool` supplies a name, description, JSON-schema parameters and a handler. Tools marked `mutating` require an
-  approval callback and are never approved by default. `Limits` bounds tool calls and tool output.
+  approval callback and are never approved by default. `Limits` bounds tool calls, tool output and (`deadline_s`) wall-clock time: once it has passed, no further request or tool call is made and the model is asked for its final answer from the results so far. A request already in flight runs to its own timeout, and a failed request is not retried after the deadline (`DeadlineExceeded`).
 - Hosts can implement the `Provider` protocol or use `ScriptedProvider`. Usage is emitted as an event when provided.
 - `pyharness.router`, `service`, `contracts`, `structured` and `tool_registry` also support existing integrations;
   configuration, prompts, keys, tier names and resource lifetimes belong to the host.
@@ -40,7 +40,7 @@ they are not yet covered by a stable-version guarantee. Modules or underscored n
 | --- | --- | --- |
 | `validate_answer(text, tool_actions)` | `None` | Checks an answer. `None` or `""` accepts it; another string is sent back as one user turn in the same conversation. May be `async`. |
 | `max_answer_repairs` | `2` | How many corrections may be requested. The answer after the last one is returned unchecked. |
-| `finish_notice` | `None` | Replaces the instruction sent when the tool-call or tool-output budget ends, exactly as written. |
+| `finish_notice` | `None` | Replaces the instruction sent when the tool-call budget, the tool-output budget or the deadline ends, exactly as written. |
 
 - `tool_actions` is a copy of the tool calls so far, each with `name`, `arguments`, `output` and `executed`.
 - A correction consumes no tool call. The model may call tools again if budget remains.

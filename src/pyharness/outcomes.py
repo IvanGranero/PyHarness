@@ -7,9 +7,10 @@ router, runtime and agents has to carry the record. Reports made outside a stage
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from typing import Any
 
 from pyharness.errors import is_retryable
@@ -50,8 +51,12 @@ def finish_reason_of(response: Any) -> str | None:
 
 
 def classify_failure(error: str, *, truncated: bool = False, provider: bool = False) -> str:
-    """schema | empty | unparseable | truncated | tool_error | provider | other."""
+    """schema | empty | unparseable | truncated | tool_error | provider | deadline | retry_replies | other."""
     text = str(error)
+    if text.startswith("deadline_exceeded"):
+        return "deadline"
+    if text.startswith("retry_replies_exceeded"):
+        return "retry_replies"
     if text.startswith("empty_response"):
         return "empty"
     if provider:
@@ -162,6 +167,43 @@ def track_context(context_id: str) -> Iterator[None]:
         yield
     finally:
         _current_context_id.reset(token)
+
+
+# A wall-clock budget for the work running in this context, as a ``time.monotonic()`` instant.
+_deadline: ContextVar[float | None] = ContextVar("pyharness_deadline", default=None)
+
+
+def set_deadline(seconds: float | None) -> Token | None:
+    """Give the work in this context ``seconds`` from now; ``None`` sets nothing. Pass the result to ``reset_deadline``.
+
+    A nested budget never extends an enclosing one. The tool loop checks it before each request and each tool call, and
+    the provider layer before each retry of a request; a request already in flight runs to its own timeout."""
+    if seconds is None:
+        return None
+    if seconds <= 0:
+        raise ValueError("a deadline must be a positive number of seconds")
+    limit = time.monotonic() + seconds
+    outer = _deadline.get()
+    return _deadline.set(limit if outer is None else min(outer, limit))
+
+
+def reset_deadline(token: Token | None) -> None:
+    if token is not None:
+        _deadline.reset(token)
+
+
+@contextmanager
+def deadline_scope(seconds: float | None) -> Iterator[None]:
+    token = set_deadline(seconds)
+    try:
+        yield
+    finally:
+        reset_deadline(token)
+
+
+def deadline_passed() -> bool:
+    limit = _deadline.get()
+    return limit is not None and time.monotonic() >= limit
 
 
 def note_call(task: str, model: str, seconds: float) -> None:

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from pyharness import outcomes
 from pyharness.context import SUMMARY_PREFIX, SUMMARY_PROMPT, Compaction, estimate_tokens, split_for_compaction
 from pyharness.events import AgentRun, emit
 from pyharness.runtime import AgentRuntime
@@ -36,10 +37,15 @@ class Limits:
     max_tool_calls: int = 8
     tool_output_chars: int = 24000
     conversation_tool_chars: int = 160000
+    # Wall-clock seconds for one ``run`` or one ``send``. Checked before each request and each tool call: when it has
+    # passed, the model is asked for its final answer from the results so far. ``None`` sets no limit.
+    deadline_s: float | None = None
 
     def __post_init__(self) -> None:
         if self.max_tool_calls < 0:
             raise ValueError("max_tool_calls must be non-negative")
+        if self.deadline_s is not None and self.deadline_s <= 0:
+            raise ValueError("deadline_s must be a positive number of seconds")
         for name in ("tool_output_chars", "conversation_tool_chars"):
             if getattr(self, name) < len(TRUNCATED_OUTPUT):
                 raise ValueError(f"{name} must fit the {len(TRUNCATED_OUTPUT)}-character truncation marker")
@@ -257,7 +263,7 @@ class Session:
         context_id = f"{label}-{uuid.uuid4().hex[:8]}"
         runtime = AgentRuntime(_HarnessLLM(self, messages, registry.can_dispatch), registry)
         trace: list[dict[str, Any]] = []
-        with registry.evidence_session():
+        with registry.evidence_session(), outcomes.deadline_scope(self.limits.deadline_s):
             text = await runtime.execute("harness", {}, context_id, tool_trace=trace)
         return RunResult(text=text, tool_calls=trace, context_id=context_id)
 

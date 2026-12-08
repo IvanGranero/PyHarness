@@ -16,6 +16,15 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+class DeadlineExceeded(Exception):
+    """The task's wall-clock budget ran out where the work cannot continue (see ``outcomes.set_deadline``).
+
+    Not retryable and not a ``RuntimeError``: repeating the attempt would only spend the time again."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(f"deadline_exceeded: {message}")
+
+
 _RETRY_AFTER_RE = re.compile(r"try again in\s+([\d.]+)\s*s", re.IGNORECASE)
 # Server-side "try later" statuses: bad gateway, unavailable, gateway timeout and the 529 "overloaded" some providers send.
 OVERLOADED_STATUS_CODES = frozenset({502, 503, 504, 529})

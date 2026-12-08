@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pyharness.errors import is_retryable
+from pyharness.errors import DeadlineExceeded, is_retryable
 from pyharness import outcomes
 from pyharness.budgets import BudgetExceededError
 
@@ -104,6 +104,11 @@ async def agent_loop(
         except BudgetExceededError as exc:
             last_error = str(exc)
             last_class = "budget"
+            outcomes.note_failure(last_class)
+            break
+        except DeadlineExceeded as exc:
+            last_error = str(exc)
+            last_class = "deadline"
             outcomes.note_failure(last_class)
             break
         except retryable_contract_errors as exc:

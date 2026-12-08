@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from pyharness.errors import _is_connection_error, is_overloaded_error, is_retryable, retry_delay_hint
+from pyharness.errors import DeadlineExceeded, _is_connection_error, is_overloaded_error, is_retryable, retry_delay_hint
 from pyharness import events, outcomes
 from pyharness import structured
 from pyharness.capabilities import DEFAULT_CAPABILITIES, REASONING_LEVELS, ModelCapabilities
@@ -1409,6 +1409,8 @@ class LLMClient:
                     continue
                 if attempt >= limit or not retryable:
                     raise
+                if outcomes.deadline_passed():
+                    raise DeadlineExceeded("the task's time limit passed before this request could be retried") from exc
                 # A stale keep-alive connection (connection error after a long
                 # idle period) is not fixed by retrying on the same dead pool.
                 # Reset the provider client's pool once to get a fresh httpx
@@ -1794,6 +1796,7 @@ class LLMClient:
         audit_attempts: list[dict[str, Any]] = []
         audit_token = self._active_audit_attempts.set(audit_attempts)
         usage_token = self._usage_observer.set(request_usage_callback)
+        deadline_token = outcomes.set_deadline(float(settings["deadline_s"]) if settings.get("deadline_s") is not None else None)
 
         try:
             if tools and tool_handler:
@@ -1874,6 +1877,7 @@ class LLMClient:
         except BaseException as exc:
             self._active_audit_attempts.reset(audit_token)
             self._usage_observer.reset(usage_token)
+            outcomes.reset_deadline(deadline_token)
             if tool_trace is not None:
                 tool_trace.extend(tool_actions)
             self._audit_log(
@@ -1890,6 +1894,7 @@ class LLMClient:
         else:
             self._active_audit_attempts.reset(audit_token)
             self._usage_observer.reset(usage_token)
+            outcomes.reset_deadline(deadline_token)
 
         completion_status = outcomes.normalize_finish_reason(outcomes.finish_reason_of(response_obj))
         if (not isinstance(text, str) or not text.strip()) and tool_actions and completion_status != "length":

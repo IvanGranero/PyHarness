@@ -36,6 +36,18 @@ TOOL_LIMIT_NOTICE = (
     "Do not call tools. Return your final answer now, using the results already supplied."
 )
 OUTPUT_LIMIT_NOTICE = "The tool-output budget is exhausted. Return the final answer using only the results supplied."
+DEADLINE_NOTICE = "The time limit for this task is reached. Do not call tools. Return your final answer now, using the results already supplied."
+
+# How many replies an adapter may ask to have sent again (``Reply.retry``) in one loop. Adapters bound their own
+# corrective turns (the chat adapter allows two); this is the loop's own ceiling, so a new adapter cannot spin forever.
+MAX_RETRY_REPLIES = 4
+
+
+class RetryRepliesExceeded(RuntimeError):
+    """An adapter kept asking for the same request to be sent again. Classified as ``retry_replies``."""
+
+    def __init__(self) -> None:
+        super().__init__(f"retry_replies_exceeded: the adapter asked for more than {MAX_RETRY_REPLIES} resends in one loop")
 
 AnswerValidator = Callable[[str, Sequence[Mapping[str, Any]]], "str | None | Awaitable[str | None]"]
 
@@ -51,8 +63,8 @@ class LoopHooks:
     without being validated. If it raises or returns another type, the answer is accepted and the failure is logged and
     reported. Cancellation propagates. The answer of the tool-free request made when a budget ends is not validated.
 
-    ``finish_notice`` replaces the built-in instruction sent when the tool-call or tool-output budget ends. It is sent
-    exactly as written."""
+    ``finish_notice`` replaces the built-in instruction sent when the tool-call budget, the tool-output budget or the
+    wall-clock deadline (``outcomes.set_deadline``) ends. It is sent exactly as written."""
 
     validate_answer: AnswerValidator | None = None
     max_answer_repairs: int = MAX_ANSWER_REPAIRS
@@ -122,11 +134,15 @@ async def run_single_call(
     tool_actions: list[dict[str, Any]],
 ) -> tuple[str, Any, list[dict[str, Any]]]:
     """One request whose tool calls are executed and recorded, with no further round (a router that only needs the call)."""
+    resends = 0
     while True:
         response = await adapter.send(request_kwargs, None, False)
         reply = adapter.interpret(response)
         if not reply.retry:
             break
+        resends += 1
+        if resends > MAX_RETRY_REPLIES:
+            raise RetryRepliesExceeded()
     for call in reply.calls:
         output = await invoke(call.name, call.arguments)
         tool_actions.append({"name": call.name, "arguments": call.arguments, "output": output, "id": call.id})
@@ -174,6 +190,7 @@ async def run_tool_loop(
         raise TypeError("validate_answer needs an adapter with append_feedback")
     calls_used = 0
     repairs = 0
+    resends = 0
     turn = 0
     # ``round_effort`` (e.g. "none") applies to evidence rounds only. A reply without tool calls is the answer; one
     # written at round effort is asked for again at the task's effort (``answer_effort``), once.
@@ -186,6 +203,10 @@ async def run_tool_loop(
     while True:
         limit = budget.max_calls if budget is not None else max_tool_calls
         remaining = max(0, limit - calls_used)
+        if outcomes.deadline_passed():
+            outcomes.note_degradation("deadline_finalize")
+            text, final_response = await adapter.finalize(hooks.finish_notice or DEADLINE_NOTICE)
+            return text, final_response, tool_actions
         if can_dispatch is not None and (not remaining or not can_dispatch()):
             notice = hooks.finish_notice or (
                 OUTPUT_LIMIT_NOTICE if remaining else TOOL_LIMIT_NOTICE.format(limit=limit))
@@ -202,6 +223,9 @@ async def run_tool_loop(
             continue
         reply = adapter.interpret(response)
         if reply.retry:
+            resends += 1
+            if resends > MAX_RETRY_REPLIES:
+                raise RetryRepliesExceeded()
             continue
         if not reply.calls:
             if round_effort and not answer_effort:
@@ -226,11 +250,12 @@ async def run_tool_loop(
 
         calls = list(reply.calls)
         if can_dispatch is None:
-            outputs = list(await asyncio.gather(*(invoke(call.name, call.arguments) for call in calls[:remaining])))
+            runnable = [] if outcomes.deadline_passed() else calls[:remaining]  # skipped calls are answered below
+            outputs = list(await asyncio.gather(*(invoke(call.name, call.arguments) for call in runnable)))
         else:
             outputs = []
             for call in calls[:remaining]:
-                if not can_dispatch():
+                if not can_dispatch() or outcomes.deadline_passed():
                     break
                 outputs.append(await invoke(call.name, call.arguments))
         dispatched = len(outputs)
