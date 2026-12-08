@@ -7,7 +7,7 @@ import unittest
 
 import httpx
 
-from pyharness import Limits, Session, Tool
+from pyharness import Policy, Session, Tool
 from pyharness.providers.scripted import ScriptedCall, ScriptedReply, outcomes
 from pyharness.agent_loop import agent_loop
 from pyharness.errors import DeadlineExceeded
@@ -83,7 +83,7 @@ class RetryReplyTests(unittest.IsolatedAsyncioTestCase):
 class DeadlineTests(unittest.IsolatedAsyncioTestCase):
     def test_limits_reject_a_non_positive_deadline(self):
         with self.assertRaises(ValueError):
-            Limits(deadline_s=0)
+            Policy(deadline_s=0)
 
     def test_a_nested_deadline_never_extends_the_outer_one(self):
         with outcomes.deadline_scope(0.001):
@@ -98,7 +98,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
             return {"value": 1}
 
         provider = ScriptedModel([call("call-1"), "final from results"])  # the 2nd request is the final one
-        session = Session(provider, [tool(slow)], Limits(deadline_s=0.05))
+        session = Session(provider, [tool(slow)], Policy(deadline_s=0.05))
         result = await session.run("go")
         self.assertEqual(result.text, "final from results")
         self.assertEqual(len(result.tool_calls), 1)  # the second call was never made
@@ -113,7 +113,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
             return call()
 
         provider = ScriptedModel([slow_reply, "final"])
-        session = Session(provider, [tool(lambda: ran.append(True))], Limits(deadline_s=0.05))
+        session = Session(provider, [tool(lambda: ran.append(True))], Policy(deadline_s=0.05))
         result = await session.run("go")
         self.assertEqual(ran, [])
         self.assertEqual(result.text, "final")
@@ -187,7 +187,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ToolTextTests(unittest.IsolatedAsyncioTestCase):
-    async def run_tool(self, returned, limits=Limits()):
+    async def run_tool(self, returned, limits=Policy()):
         provider = ScriptedModel([call(), "done"])
         result = await Session(provider, [tool(lambda: returned)], limits).run("go")
         return result.tool_calls[0]["output"]
@@ -203,7 +203,7 @@ class ToolTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(await self.run_tool({"a": (1, 2)})), {"a": [1, 2]})
 
     async def test_text_nested_too_deeply_for_json_is_bounded_not_an_error(self):
-        output = json.loads(await self.run_tool("[" * 200000 + "]" * 200000, Limits(tool_output_chars=2000)))
+        output = json.loads(await self.run_tool("[" * 200000 + "]" * 200000, Policy(tool_output_chars=2000)))
         self.assertTrue(output["truncated"])
         self.assertNotIn("error", output)
 

@@ -40,11 +40,17 @@ Step = "str | ScriptedReply | BaseException | Callable[[Sequence, Sequence], obj
 class _ScriptedConversation:
     """The tool-loop adapter of a script: it keeps the neutral chat-shaped message list."""
 
-    def __init__(self, model: "ScriptedModel", messages: list[dict[str, Any]], tools: Sequence[Mapping[str, Any]]) -> None:
-        self.model, self.messages, self.tools = model, messages, tools
+    def __init__(self, model: "ScriptedModel", messages: list[dict[str, Any]], tools: Sequence[Mapping[str, Any]],
+                 on_usage: Callable[..., Any] | None = None) -> None:
+        self.model, self.messages, self.tools, self.on_usage = model, messages, tools, on_usage
 
     async def _ask(self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> ScriptedReply:
-        return await self.model._next(messages, tools)
+        response = await self.model._next(messages, tools)
+        if response.usage and self.on_usage is not None:
+            observed = self.on_usage(dict(response.usage))
+            if inspect.isawaitable(observed):
+                await observed
+        return response
 
     async def send(self, kwargs: Mapping[str, Any], remaining: int | None, ready: bool) -> ScriptedReply:
         messages = list(self.messages)
@@ -120,7 +126,7 @@ class ScriptedModel:
                     *wire.serialize_history(records, "chat_completions")]
         specs = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("parameters", {})}
                  for t in (tools or [])] if tool_handler else []
-        conversation = _ScriptedConversation(self, messages, specs)
+        conversation = _ScriptedConversation(self, messages, specs, request_usage_callback)
         actions: list[dict[str, Any]] = []
 
         async def invoke(name: str, arguments: Mapping[str, Any]) -> str:

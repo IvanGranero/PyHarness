@@ -1,7 +1,7 @@
 """Run conversations with a caller-supplied provider and tools on the caller's event loop.
 
 A host supplies a ``Model`` (``LLMClient`` for a real provider, ``ScriptedModel`` for tests; both run the one tool loop
-of ``pyharness.tool_loop``), the ``Tool`` objects it authorizes and immutable ``Limits``. The session owns the rest: a private
+of ``pyharness.tool_loop``), the ``Tool`` objects it authorizes and an immutable ``Policy``. The session owns the rest: a private
 ``ToolRegistry`` (allow-list, argument guards, per-turn cache, output caps with a ``truncated`` marker), approval of
 mutating tools, events, an optional transcript, optional compaction and optional ``LoopHooks``. It reads no configuration
 file, starts no event loop and owns no model connection: the caller's loop and model are borrowed.
@@ -25,46 +25,33 @@ from pyharness import outcomes
 from pyharness.tool_dispatch import ToolHandler, invoke_tool_handler
 from pyharness.context import SUMMARY_PREFIX, SUMMARY_PROMPT, Compaction, estimate_tokens, split_for_compaction
 from pyharness.events import AgentRun, emit
+from pyharness.policy import EFFECTS, Policy
 from pyharness.tool_history import HistoryRecord
 from pyharness.tool_loop import LoopHooks
 from pyharness.tool_registry import TRUNCATED_OUTPUT, ToolRegistry
 from pyharness.transcript import Transcript
-
-
-@dataclass(frozen=True)
-class Limits:
-    """Character limits count result text as delivered, including JSON escaping and truncation markers."""
-
-    max_tool_calls: int = 8
-    tool_output_chars: int = 24000
-    conversation_tool_chars: int = 160000
-    # Wall-clock seconds for one ``run`` or one ``send``. Checked before each request and each tool call: when it has
-    # passed, the model is asked for its final answer from the results so far. ``None`` sets no limit.
-    deadline_s: float | None = None
-
-    def __post_init__(self) -> None:
-        if self.max_tool_calls < 0:
-            raise ValueError("max_tool_calls must be non-negative")
-        if self.deadline_s is not None and self.deadline_s <= 0:
-            raise ValueError("deadline_s must be a positive number of seconds")
-        for name in ("tool_output_chars", "conversation_tool_chars"):
-            if getattr(self, name) < len(TRUNCATED_OUTPUT):
-                raise ValueError(f"{name} must fit the {len(TRUNCATED_OUTPUT)}-character truncation marker")
+from pyharness.usage import TokenPricing, TokenTracker
 
 
 @dataclass(frozen=True)
 class Tool:
     """One authorized tool. ``parameters`` is a JSON schema; string properties may declare ``maxLength``.
 
-    ``mutating`` marks a tool that changes something outside the conversation: the session asks its ``approve`` callback
-    before every call."""
+    ``effects`` says what the tool may do outside the conversation (``pyharness.policy.EFFECTS``). A tool whose effects meet
+    the policy's ``ask_for`` needs the session's ``approve`` callback before every call; one that meets ``deny`` is refused
+    when the session is built."""
 
     name: str
     description: str
     parameters: Mapping[str, Any]
     handler: Callable[..., Any]
     cacheable: bool = False
-    mutating: bool = False
+    effects: frozenset[str] = frozenset({"read"})
+
+    def __post_init__(self) -> None:
+        unknown = set(self.effects) - EFFECTS
+        if unknown:
+            raise ValueError(f"Tool {self.name!r} has unknown effects: {', '.join(sorted(unknown))}")
 
 
 class Model(Protocol):
@@ -142,15 +129,16 @@ def _string_length_guard(name: str, arguments: Mapping[str, Any], *, schemas: Ma
 
 
 class Session:
-    """One authorized tool set, one set of limits, one optional conversation."""
+    """One authorized tool set, one ``Policy``, one optional conversation."""
 
     def __init__(
         self,
         model: Model,
         tools: Sequence[Tool],
-        limits: Limits = Limits(),
+        policy: Policy = Policy(),
         *,
         system: str = "",
+        pricing: TokenPricing | None = None,
         settings: Mapping[str, Any] | None = None,
         approve: Approver | None = None,
         transcript: str | Path | None = None,
@@ -158,7 +146,11 @@ class Session:
         hooks: LoopHooks | None = None,
     ) -> None:
         self.model = model
-        self.limits = copy.copy(limits)
+        self.policy = policy
+        if policy.max_usd is not None and pricing is None:
+            raise ValueError("Policy.max_usd needs the session's pricing")
+        self._pricer = TokenTracker()
+        self._pricer.register_model("session", pricing or TokenPricing())
         self.system = system
         self.settings = dict(settings or {})
         self.approve = approve
@@ -170,11 +162,14 @@ class Session:
         if len(self._handlers) != len(self._definitions):
             raise ValueError("Tool names must be unique within a session")
         self._cacheable = frozenset(t.name for t in tools if t.cacheable)
-        self._mutating = frozenset(t.name for t in tools if t.mutating)
-        if self._mutating and approve is None:
+        denied = sorted(t.name for t in tools if t.effects & policy.deny)
+        if denied:
+            raise ValueError("The policy denies the effects of these tools: " + ", ".join(denied))
+        self._approval = frozenset(t.name for t in tools if t.effects & policy.ask_for)
+        if self._approval and approve is None:
             raise ValueError(
                 "These tools change things outside the conversation and need an approve callback: "
-                + ", ".join(sorted(self._mutating))
+                + ", ".join(sorted(self._approval))
             )
         self._transcript = Transcript(transcript) if transcript is not None else None
         self._history: list[dict[str, Any]] = self._transcript.load() if self._transcript else []
@@ -186,7 +181,7 @@ class Session:
         return copy.deepcopy(self._history)
 
     async def _refusal(self, name: str, arguments: Mapping[str, Any]) -> str | None:
-        if name not in self._mutating:
+        if name not in self._approval:
             return None
         emit("approval_request", name=name, arguments=dict(arguments))
         decision = self.approve(name, copy.deepcopy(dict(arguments)))
@@ -201,8 +196,8 @@ class Session:
         registry = ToolRegistry(
             self._definitions, self._handlers,
             guards=[lambda name, arguments: _string_length_guard(name, arguments, schemas=schemas)],
-            output_limits={"tool_output_chars": self.limits.tool_output_chars,
-                           "conversation_tool_chars": self.limits.conversation_tool_chars},
+            output_limits={"tool_output_chars": self.policy.tool_output_chars,
+                           "conversation_tool_chars": self.policy.conversation_tool_chars},
         )
         registry.cacheable_tools = self._cacheable
         context_id = f"{label}-{uuid.uuid4().hex[:8]}"
@@ -231,22 +226,39 @@ class Session:
                 return problem
 
             hooks = replace(hooks, validate_answer=recording)
-        settings = {**self.settings, "max_tool_calls": self.limits.max_tool_calls}
-        if self.limits.deadline_s is not None:
-            settings["deadline_s"] = self.limits.deadline_s
+        spent = {"tokens": 0, "usd": 0.0}
+
+        async def on_usage(usage: Mapping[str, Any]) -> None:
+            spent["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            spent["usd"] += self._pricer.estimate_usage_cost(usage, model_name="session")
+            emit("usage", **dict(usage))
+
+        def may_dispatch() -> bool:
+            """The tool-output budget, and the token and USD budgets. Checked before every request and tool call."""
+            if not registry.can_dispatch():
+                return False
+            policy = self.policy
+            if ((policy.max_total_tokens is not None and spent["tokens"] >= policy.max_total_tokens)
+                    or (policy.max_usd is not None and spent["usd"] >= policy.max_usd)):
+                outcomes.note_degradation("budget_finalize")
+                return False
+            return True
+
+        settings = {**self.settings, "max_tool_calls": self.policy.max_tool_calls}
+        if self.policy.deadline_s is not None:
+            settings["deadline_s"] = self.policy.deadline_s
         emit("turn_start", messages=len(prior) + 1)
         text: str | None = None
         try:
             with registry.evidence_session(), outcomes.track_context(context_id):
-                text, usage = await self.model.generate_chat(
+                text, _ = await self.model.generate_chat(
                     self.system, prompt, settings, context_id, tools=self._definitions, tool_handler=handler,
-                    preloaded_history=_records(prior), tool_trace=trace, hooks=hooks, can_dispatch=registry.can_dispatch,
+                    preloaded_history=_records(prior), tool_trace=trace, hooks=hooks, can_dispatch=may_dispatch,
+                    request_usage_callback=on_usage,
                 )
         except BaseException as exc:
             exc.added = _turn_messages(prompt, trace, None, corrections)  # type: ignore[attr-defined]
             raise
-        if usage:
-            emit("usage", **dict(usage))
         emit("text", text=text)
         return RunResult(text=text, tool_calls=trace, context_id=context_id), _turn_messages(prompt, trace, text, corrections)
 

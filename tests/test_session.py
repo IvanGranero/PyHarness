@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pyharness import Limits, Session, Tool
+from pyharness import Policy, Session, Tool
 from pyharness.providers.scripted import ScriptedCall, ScriptedReply
 from pyharness.providers.scripted import ScriptedModel
 
@@ -13,13 +13,13 @@ def call(name="inspect", arguments=None, call_id="call-1"):
     return ScriptedReply(calls=[ScriptedCall(call_id, name, arguments or {})])
 
 
-def tool(handler, *, mutating=False, cacheable=False):
+def tool(handler, *, effects=frozenset({"read"}), cacheable=False):
     return Tool(
         name="inspect",
         description="Inspect a value.",
         parameters={"type": "object", "properties": {}, "required": []},
         handler=handler,
-        mutating=mutating,
+        effects=effects,
         cacheable=cacheable,
     )
 
@@ -35,7 +35,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         called = []
         session = Session(
             ScriptedModel([call(), "denied"]),
-            [tool(lambda: called.append(True), mutating=True)],
+            [tool(lambda: called.append(True), effects=frozenset({"write"}))],
             approve=lambda name, arguments: False,
         )
         result = await session.run("inspect")
@@ -44,7 +44,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mutating_tool_requires_approval_callback(self):
         with self.assertRaisesRegex(ValueError, "approve callback"):
-            Session(ScriptedModel([]), [tool(lambda: None, mutating=True)])
+            Session(ScriptedModel([]), [tool(lambda: None, effects=frozenset({"write"}))])
 
     async def test_unregistered_tool_and_invalid_arguments_do_not_execute(self):
         called = []
@@ -59,7 +59,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("error", json.loads(result.tool_calls[1]["output"]))
 
     async def test_output_is_bounded_and_marked(self):
-        limits = Limits(tool_output_chars=100)
+        limits = Policy(tool_output_chars=100)
         provider = ScriptedModel([call(), "finished"])
         result = await Session(provider, [tool(lambda: "x" * 1000)], limits).run("inspect")
         output = result.tool_calls[0]["output"]
@@ -72,7 +72,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         result = await Session(
             provider,
             [tool(lambda: called.append(True))],
-            Limits(max_tool_calls=1),
+            Policy(max_tool_calls=1),
         ).run("inspect")
         self.assertEqual(len(called), 1)
         self.assertEqual(result.text, "finished")

@@ -4,7 +4,7 @@ import asyncio
 import json
 import unittest
 
-from pyharness import Limits, Session, Tool
+from pyharness import Policy, Session, Tool
 from pyharness.providers.scripted import ScriptedCall, ScriptedReply
 from pyharness.providers.scripted import ScriptedModel
 from pyharness.tool_loop import OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_NOTICE
@@ -39,7 +39,7 @@ class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_endless_tool_calls_end_at_the_budget_with_a_final_request_without_tools(self):
         provider = ScriptedModel([call(call_id=f"c{n}") for n in range(2)] + ["final"])
-        result = await Session(provider, [tool(lambda: {"ok": True})], Limits(max_tool_calls=2)).run("go")
+        result = await Session(provider, [tool(lambda: {"ok": True})], Policy(max_tool_calls=2)).run("go")
         self.assertEqual(result.text, "final")
         self.assertEqual(len(result.tool_calls), 2)
         self.assertEqual(provider.requests[-1]["tools"], [])
@@ -49,13 +49,13 @@ class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
         ran = []
         batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "inspect", {}) for n in range(4)])
         provider = ScriptedModel([batch, "final"])
-        result = await Session(provider, [tool(lambda: ran.append(1))], Limits(max_tool_calls=2)).run("go")
+        result = await Session(provider, [tool(lambda: ran.append(1))], Policy(max_tool_calls=2)).run("go")
         self.assertEqual(len(ran), 2)
         self.assertEqual([action["executed"] for action in result.tool_calls], [True, True, False, False])
 
     async def test_output_budget_ends_the_loop_with_its_own_notice(self):
         provider = ScriptedModel([call(call_id="c1"), "final"])
-        limits = Limits(max_tool_calls=5, tool_output_chars=400, conversation_tool_chars=len('{"truncated":true}') + 5)
+        limits = Policy(max_tool_calls=5, tool_output_chars=400, conversation_tool_chars=len('{"truncated":true}') + 5)
         result = await Session(provider, [tool(lambda: "x" * 5000)], limits).run("go")
         self.assertEqual(result.text, "final")
         self.assertEqual(provider.requests[-1]["messages"][-1]["content"], OUTPUT_LIMIT_NOTICE)
@@ -63,7 +63,7 @@ class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_large_result_is_cut_with_a_marker_not_silently(self):
         provider = ScriptedModel([call(), "done"])
-        result = await Session(provider, [tool(lambda: "y" * 100000)], Limits(tool_output_chars=1000)).run("go")
+        result = await Session(provider, [tool(lambda: "y" * 100000)], Policy(tool_output_chars=1000)).run("go")
         output = json.loads(result.tool_calls[0]["output"])
         self.assertTrue(output["truncated"])
         self.assertLessEqual(len(result.tool_calls[0]["output"]), 1000)

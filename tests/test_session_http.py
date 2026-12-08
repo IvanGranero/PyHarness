@@ -7,7 +7,7 @@ import unittest
 
 import httpx
 
-from pyharness import Limits, Session, Tool
+from pyharness import Policy, Session, Tool
 from pyharness.providers.client import LLMClient
 
 
@@ -75,7 +75,7 @@ class SessionOverHttp(unittest.IsolatedAsyncioTestCase):
         llm = client(server)
         try:
             session = Session(llm, [tool(lambda: called.append(1) or "x" * 500)],
-                              Limits(max_tool_calls=5, tool_output_chars=100, conversation_tool_chars=100))
+                              Policy(max_tool_calls=5, tool_output_chars=100, conversation_tool_chars=100))
             result = await session.run("go")
         finally:
             await llm.aclose()
@@ -112,7 +112,7 @@ class SessionOverHttp(unittest.IsolatedAsyncioTestCase):
         llm = client(server)
         try:
             result = await Session(llm, [tool(lambda: (__import__("time").sleep(0.2), "ok")[1])],
-                                   Limits(deadline_s=0.05)).run("go")
+                                   Policy(deadline_s=0.05)).run("go")
         finally:
             await llm.aclose()
         self.assertEqual(result.text, "late answer")
