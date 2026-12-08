@@ -13,6 +13,7 @@ from pyharness.prompts import CACHE_BREAKPOINT, PromptCatalog
 from pyharness.harness import Model
 from pyharness.providers.client import ToolDefinition, ToolHandler, UsageCallback
 from pyharness.structured import SchemaRegistry
+from pyharness.task_model import TaskModel
 from pyharness.tool_loop import LoopHooks
 from pyharness.tool_history import HistoryRecord
 from pyharness.usage import TokenPricing, TokenTracker
@@ -77,9 +78,11 @@ class LLMService:
         preloaded_history: Sequence[HistoryRecord] | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
+        can_dispatch: Callable[[], bool] | None = None,
     ) -> str:
         """Render and execute one configured prompt task. ``tool_trace`` receives the executed
-        tool calls with their outputs. ``hooks`` is the host's tool-loop policy (``LoopHooks``)."""
+        tool calls with their outputs. ``hooks`` is the host's tool-loop policy (``LoopHooks``). ``can_dispatch`` is asked
+        before every tool call (a host's hard budget stops the loop through it)."""
         if task_name not in self.prompts:
             raise ValueError(f"Task '{task_name}' not found in prompts.json")
 
@@ -168,6 +171,7 @@ class LLMService:
                 request_usage_callback=record_request_usage,
                 tool_trace=tool_trace,
                 hooks=hooks,
+                can_dispatch=can_dispatch,
             )
         finally:
             outcomes.note_call(task_name, self.model_name, time.time() - start_time)
@@ -186,6 +190,10 @@ class LLMService:
         )
         logger.debug("[LLM Response Preview] %s", preview)
         return result_text
+
+    def task_model(self, task_name: str, **options: Any) -> TaskModel:
+        """The task as a ``Model`` for a ``Session`` (see ``pyharness.task_model``)."""
+        return TaskModel(self, task_name, **options)
 
     def set_audit_context(self, context_id: str | None) -> None:
         """Override per-task audit filenames for one application run."""

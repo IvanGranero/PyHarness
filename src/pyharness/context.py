@@ -31,8 +31,13 @@ SUMMARY_PREFIX = "Summary of the earlier conversation:\n"
 
 @dataclass(frozen=True)
 class Compaction:
+    """``summarizer`` is the ``Model`` that writes the tier 2 summary (a host passes a catalog task so the summary has its
+    own tier, audit record and usage); ``None`` uses the session's own model. ``prompt`` is the request sent to it."""
+
     max_tokens: int
     keep_turns: int = 2
+    summarizer: Any = None
+    prompt: str = SUMMARY_PROMPT
 
     def __post_init__(self) -> None:
         if self.max_tokens <= 0 or self.keep_turns < 0:

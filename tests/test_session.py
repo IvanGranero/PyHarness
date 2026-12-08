@@ -147,6 +147,53 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         events = [event async for event in run]
         self.assertEqual(events[-1].kind, "error")
 
+    async def test_call_tool_runs_without_a_model_and_records_the_exchange_when_asked(self):
+        model = ScriptedModel(["after"])
+        session = Session(model, [tool(lambda: {"value": 7})])
+        self.assertEqual(json.loads(await session.call_tool("inspect", {})), {"value": 7})
+        self.assertEqual(session.history, [])                                  # no prompt: nothing recorded
+        await session.call_tool("inspect", {}, prompt="inspect it")
+        self.assertEqual([m["role"] for m in session.history], ["user", "assistant"])
+        self.assertEqual(model.requests, [])                                   # no model request was made
+        await session.send("next")
+        self.assertEqual(model.requests[0]["messages"][0], {"role": "user", "content": "inspect it"})
+
+    async def test_call_tool_uses_the_sessions_approval_caps_and_error_shape(self):
+        called = []
+        write = Tool(name="inspect", description="d", parameters={"type": "object", "properties": {}, "required": []},
+                     handler=lambda: called.append(True) or "x" * 500, effects=frozenset({"write"}))
+        denied = Session(ScriptedModel([]), [write], approve=lambda name, arguments: False)
+        self.assertFalse(json.loads(await denied.call_tool("inspect", {}))["executed"])
+        self.assertEqual(called, [])
+        capped = Session(ScriptedModel([]), [write], Policy(tool_output_chars=100), approve=lambda name, arguments: True)
+        output = await capped.call_tool("inspect", {})
+        self.assertEqual(called, [True])
+        self.assertLessEqual(len(output), 100)
+        self.assertIn("truncated", output)
+        self.assertIn("error", json.loads(await capped.call_tool("missing", {})))     # unknown tool: the model's error shape
+        self.assertIn("error", json.loads(await capped.call_tool("inspect", {"extra": 1})))  # invalid arguments
+
+    async def test_call_tool_and_add_exchange_wait_for_a_running_turn_and_reach_the_transcript(self):
+        gate = asyncio.Event()
+
+        async def hang(messages, tools):
+            await gate.wait()
+            return "done"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.jsonl"
+            session = Session(ScriptedModel([hang]), [tool(lambda: 1)], transcript=path)
+            run = session.send("busy")
+            await asyncio.sleep(0.01)
+            with self.assertRaisesRegex(RuntimeError, "still answering"):
+                await session.call_tool("inspect", {})
+            with self.assertRaisesRegex(RuntimeError, "still answering"):
+                session.add_exchange("u", "a")
+            gate.set()
+            await run
+            session.add_exchange("from the gui", "analysis")
+            self.assertEqual(Session(ScriptedModel([]), [], transcript=path).history, session.history)
+
 
 if __name__ == "__main__":
     unittest.main()

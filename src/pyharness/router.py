@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pyharness.prompts import PromptCatalog
 from pyharness.providers.client import ToolDefinition, ToolHandler, UsageCallback
+from pyharness.task_model import TaskModel
 from pyharness.tool_history import HistoryRecord
 from pyharness.tool_loop import LoopHooks
 
@@ -133,6 +134,7 @@ class TieredLLMService:
         preloaded_history: Sequence[HistoryRecord] | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
+        can_dispatch: Callable[[], bool] | None = None,
     ) -> str:
         tier = self._tier_for(task_name, kwargs, settings_override)
         profile = self.task_profiles.get(task_name)
@@ -141,12 +143,17 @@ class TieredLLMService:
             effective_settings.update({
                 key: value for key, value in settings_override.items() if key != "tier"
             })
-        optional = {key: value for key, value in (("tool_trace", tool_trace), ("hooks", hooks)) if value is not None}
+        optional = {key: value for key, value in (
+            ("tool_trace", tool_trace), ("hooks", hooks), ("can_dispatch", can_dispatch)) if value is not None}
         service = self.services[tier]
         return await service.execute_task(
             task_name, kwargs, context_id, effective_settings or None, usage_callback, tools, tool_handler,
             preloaded_history, **optional,
         )
+
+    def task_model(self, task_name: str, **options: Any) -> TaskModel:
+        """The task as a ``Model`` for a ``Session``; each request is routed to the task's tier."""
+        return TaskModel(self, task_name, **options)
 
     @property
     def tracker(self):

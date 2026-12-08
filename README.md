@@ -39,7 +39,11 @@ configuration and closes it with `await client.aclose()`). Replies are not strea
   a turn, using the larger of a character estimate and the last request's measured tokens. Tier 1 replaces old tool outputs
   with a marked digest; if that is not enough a structured summary is requested from the model; if that fails the digest
   stands. The system prompt, the tools and the last `keep_turns` turns are never compacted. Compaction runs between turns,
-  not inside a turn's tool loop.
+  not inside a turn's tool loop. `Compaction(summarizer=..., prompt=...)` lets the host write the summary with a model of its own.
+- `session.call_tool(name, arguments, prompt=...)` runs one tool without a model through the session's guards, approval, caps and events;
+  `session.add_exchange(user, assistant)` records an answer the host produced itself.
+- `llm_service.task_model("task", variables=...)` (also on `TieredLLMService`) is a catalog task as a `Model`: a `Session` on it uses
+  the task's system prompt, settings, tier, usage accounting and audit record, because each request is one `execute_task`.
 - A model is anything with the `Model.generate_chat` method: `LLMClient` for a real provider, `ScriptedModel` for tests (it runs the same tool loop, so limits, deadlines and answer validation behave as in production). Usage is emitted as an event.
 - `pyharness.router`, `service`, `contracts`, `structured` and `tool_registry` also support existing integrations;
   configuration, prompts, keys, tier names and resource lifetimes belong to the host.
@@ -125,6 +129,7 @@ Replies are not streamed, so it bounds the wait for the reply.
 
 ## Changes
 
+- Added `task_model` on the services, `Compaction.summarizer`/`prompt`, `Session.call_tool` and `Session.add_exchange`; `execute_task` takes `can_dispatch`.
 - Added `LoopHooks`, `RequestOptions` and the `tool_round_timeout` model setting.
 - The built-in notices sent when the tool budget ends, or after a tool call written as text, no longer ask for JSON.
   A host that relies on that wording sets `finish_notice`, or states the answer format in its own prompt.

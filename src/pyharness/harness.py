@@ -24,7 +24,7 @@ from typing import Any, Protocol
 from pyharness import outcomes
 from pyharness.tool_dispatch import ToolHandler, invoke_tool_handler
 from pyharness.context import (
-    SUMMARY_PREFIX, SUMMARY_PROMPT, Compaction, digest_tool_outputs, estimate_tokens, split_for_compaction,
+    SUMMARY_PREFIX, Compaction, digest_tool_outputs, estimate_tokens, split_for_compaction,
 )
 from pyharness.events import AgentRun, emit
 from pyharness.policy import EFFECTS, Policy
@@ -193,9 +193,9 @@ class Session:
         emit("approval", name=name, approved=approved is True)
         return None if approved is True else f"The user did not approve this '{name}' call."
 
-    async def _converse(self, prior: Sequence[Mapping[str, Any]], prompt: str, label: str) -> tuple[RunResult, list[dict[str, Any]]]:
-        """One turn over ``prior``. Returns the result and what the turn adds to the conversation, which is kept also
-        when the turn fails (it then rides on the raised exception as ``added``)."""
+    def _runtime(self) -> tuple[ToolRegistry, Callable[[str, Mapping[str, Any]], Awaitable[str]]]:
+        """The registry and the dispatching handler a turn, or a direct call, runs its tools through: guards, output
+        limits, cache, approval and events are the same for both."""
         schemas = {d["name"]: d["parameters"] for d in self._definitions}
         registry = ToolRegistry(
             self._definitions, self._handlers,
@@ -204,8 +204,6 @@ class Session:
                            "conversation_tool_chars": self.policy.conversation_tool_chars},
         )
         registry.cacheable_tools = self._cacheable
-        context_id = f"{label}-{uuid.uuid4().hex[:8]}"
-        trace: list[dict[str, Any]] = []
 
         async def handler(name: str, arguments: Mapping[str, Any]) -> str:
             refusal = await self._refusal(name, arguments)
@@ -216,6 +214,40 @@ class Session:
                 output = json.dumps({"error": refusal, "executed": False})
             emit("tool_end", name=name, output=output)
             return output
+
+        return registry, handler
+
+    async def call_tool(self, name: str, arguments: Mapping[str, Any], *, prompt: str | None = None) -> str:
+        """Run one tool without a model, through the same registry, guards, approval, output caps and events as a turn,
+        and return its output (an unknown, refused or failing call is the same JSON error a model would be shown).
+
+        With ``prompt``, the call is recorded in the conversation as that user message and the output as the answer, so
+        later turns see it. Without it, nothing is recorded. One call or turn at a time."""
+        if self._sending:
+            raise RuntimeError("This session is still answering the previous message")
+        registry, handler = self._runtime()
+        with registry.evidence_session():
+            output = await handler(name, dict(arguments))
+        if prompt is not None:
+            self.add_exchange(prompt, output)
+        return output
+
+    def add_exchange(self, user: str, assistant: str) -> None:
+        """Record a request and its answer that did not come from this session's model (for example a result the host
+        produced itself), so the next turn sees it. Written to the transcript like any turn."""
+        if self._sending:
+            raise RuntimeError("This session is still answering the previous message")
+        added = [{"role": "user", "content": user}, {"role": "assistant", "content": assistant}]
+        self._history.extend(added)
+        if self._transcript:
+            self._transcript.append(added)
+
+    async def _converse(self, prior: Sequence[Mapping[str, Any]], prompt: str, label: str) -> tuple[RunResult, list[dict[str, Any]]]:
+        """One turn over ``prior``. Returns the result and what the turn adds to the conversation, which is kept also
+        when the turn fails (it then rides on the raised exception as ``added``)."""
+        registry, handler = self._runtime()
+        context_id = f"{label}-{uuid.uuid4().hex[:8]}"
+        trace: list[dict[str, Any]] = []
 
         corrections: list[tuple[str, str]] = []
         hooks = self.hooks
@@ -307,8 +339,8 @@ class Session:
         # Tier 2: a structured summary. If it cannot be written, tier 1 stands.
         reason = ""
         try:
-            summary_text, _ = await self.model.generate_chat(
-                self.system, SUMMARY_PROMPT, {"max_tool_calls": 0}, None, preloaded_history=_records(digested))
+            summary_text, _ = await (self.compaction.summarizer or self.model).generate_chat(
+                self.system, self.compaction.prompt, {"max_tool_calls": 0}, None, preloaded_history=_records(digested))
         except Exception as exc:  # noqa: BLE001 - cancellation is not an Exception and propagates
             summary_text, reason = "", f"{type(exc).__name__}: {exc}"
         if not summary_text.strip():

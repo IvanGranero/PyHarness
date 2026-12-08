@@ -118,6 +118,26 @@ class CompactionTests(unittest.IsolatedAsyncioTestCase):
         async with quiet.send("two") as run:
             self.assertNotIn("compaction", [e.kind async for e in run])
 
+    async def test_summary_is_written_by_the_hosts_summarizer_with_its_prompt(self):
+        step = responder()
+        summarizer = ScriptedModel(["Goal: from the summarizer"])
+        model, session = make(step, Compaction(max_tokens=200, keep_turns=1, summarizer=summarizer, prompt="Write the digest."))
+        for index in range(3):
+            await session.send(f"question {index}")
+        self.assertEqual(step.state["summaries"], 0)                       # the session's own model wrote none
+        self.assertEqual(summarizer.requests[0]["messages"][-1]["content"], "Write the digest.")
+        self.assertIn("from the summarizer", session.history[0]["content"])
+
+    async def test_a_failing_summarizer_leaves_the_digest(self):
+        model, session = make(responder(), Compaction(max_tokens=200, keep_turns=1, summarizer=ScriptedModel([RuntimeError("tier down")])))
+        events = []
+        for index in range(3):
+            async with session.send(f"question {index}") as run:
+                events += [e async for e in run]
+        failed = [e.data for e in events if e.kind == "compaction" and not e.data["compacted"]]
+        self.assertTrue(failed and "tier down" in failed[0]["reason"])
+        self.assertTrue(any(json.loads(m["content"]).get("omitted") for m in session.history if m["role"] == "tool"))
+
 
 if __name__ == "__main__":
     unittest.main()
