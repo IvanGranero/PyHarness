@@ -4,7 +4,7 @@ import types
 import unittest
 
 from pyharness import LoopHooks, outcomes
-from pyharness.providers.client import _AnthropicLoop, _ChatLoop, _ResponsesLoop
+from pyharness.providers.wire import _AnthropicLoop, _ChatLoop, _ResponsesLoop
 from pyharness.tool_loop import OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_NOTICE, Reply, ToolCall, run_tool_loop
 
 

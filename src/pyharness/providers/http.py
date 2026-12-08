@@ -10,7 +10,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pyharness.harness import ProviderCall, ProviderReply
-from pyharness.providers.client import LLMClient, _is_anthropic_messages_style
+from pyharness.providers import wire as fmt
+from pyharness.providers.client import LLMClient
+from pyharness.providers.wire import _is_anthropic_messages_style
 
 
 class HTTPProvider:
@@ -83,7 +85,7 @@ class HTTPProvider:
         client = self.client
         raw, key = client._next_client()
         settings = client._build_request_kwargs(self.settings, has_tools=bool(tools))
-        extra = {"tools": client._tool_specs(tools, strict=False)} if tools else {}
+        extra = {"tools": fmt.tool_specs(tools, client.api_style, strict=False)} if tools else {}
         content = None
         if _is_anthropic_messages_style(client.api_style):
             system, wire = self._anthropic(messages)
@@ -97,22 +99,22 @@ class HTTPProvider:
             response = await client._with_retries(
                 lambda: raw.messages(messages=wire, **extra, **settings), client_key=key)
             content = response.get("content")
-            text = client._anthropic_text(response)
+            text = fmt.anthropic_text(response)
             calls = [ProviderCall(block["id"], block["name"], block.get("input") or {})
                      for block in content or [] if block.get("type") == "tool_use"]
         elif client.api_style == "responses":
             response = await client._with_retries(
                 lambda: raw.responses(input=self._responses(messages), **extra, **settings), client_key=key)
-            text = client._responses_text(response)
-            calls = [ProviderCall(item["call_id"], item["name"], client._safe_json_loads(item.get("arguments")))
+            text = fmt.responses_text(response)
+            calls = [ProviderCall(item["call_id"], item["name"], fmt.safe_json_loads(item.get("arguments")))
                      for item in response.get("output") or [] if item.get("type") == "function_call"]
         else:
             response = await client._with_retries(
                 lambda: raw.chat_completions(messages=self._chat(messages), **extra, **settings), client_key=key)
-            answer = client._chat_message(response)
+            answer = fmt.chat_message(response)
             text = answer.get("content") or ""
-            calls = [ProviderCall(call.get("id"), client._chat_call_name(call),
-                                  client._safe_json_loads(client._chat_call_arguments(call)))
+            calls = [ProviderCall(call.get("id"), fmt.chat_call_name(call),
+                                  fmt.safe_json_loads(fmt.chat_call_arguments(call)))
                      for call in answer.get("tool_calls") or []]
-        usage = client._normalize_usage(client._response_usage(response))
+        usage = client._normalize_usage(fmt.response_usage(response))
         return ProviderReply(text=text, calls=calls, usage=usage or None, content=content)

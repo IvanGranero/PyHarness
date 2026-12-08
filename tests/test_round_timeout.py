@@ -3,7 +3,8 @@ import unittest
 
 import httpx
 
-from pyharness.providers.client import LLMClient, RequestOptions, _ChatLoop, _ProviderClient
+from pyharness.providers.client import LLMClient, _ProviderClient
+from pyharness.providers.wire import RequestOptions, _ChatLoop
 
 
 class RecordingHTTP:
