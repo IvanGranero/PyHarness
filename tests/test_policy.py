@@ -40,6 +40,17 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.text, "final")
         self.assertEqual(model.requests[-1]["tools"], [])
 
+    async def test_context_guard_stops_tool_use_before_the_window_overflows(self):
+        called = []
+        big = ScriptedReply(calls=[ScriptedCall("c1", "inspect", {})], usage={"input_tokens": 8600, "output_tokens": 10})
+        model = ScriptedModel([big, "final from the evidence"])
+        result = await Session(model, [tool(handler=lambda: called.append(1) or "ok")],
+                               Policy(context_window=10000)).run("go")  # 8,600 >= 85% of 10,000
+        self.assertEqual((result.text, called), ("final from the evidence", []))
+        self.assertEqual(model.requests[-1]["tools"], [])
+        with self.assertRaises(ValueError):
+            Policy(context_fraction=1.0)
+
     def test_usd_budget_needs_pricing(self):
         with self.assertRaisesRegex(ValueError, "pricing"):
             Session(ScriptedModel([]), [tool()], Policy(max_usd=1.0))

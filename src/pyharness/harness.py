@@ -230,20 +230,24 @@ class Session:
                 return problem
 
             hooks = replace(hooks, validate_answer=recording)
-        spent = {"tokens": 0, "usd": 0.0}
+        spent = {"tokens": 0, "usd": 0.0, "input": 0}
         self._last_request_tokens = 0
 
         async def on_usage(usage: Mapping[str, Any]) -> None:
             spent["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             spent["usd"] += self._pricer.estimate_usage_cost(usage, model_name="session")
             self._last_request_tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            spent["input"] = int(usage.get("input_tokens") or 0)
             emit("usage", **dict(usage))
 
         def may_dispatch() -> bool:
-            """The tool-output budget, and the token and USD budgets. Checked before every request and tool call."""
+            """The tool-output budget, the context window, and the token and USD budgets. Checked before every request and tool call."""
             if not registry.can_dispatch():
                 return False
             policy = self.policy
+            if policy.context_window is not None and spent["input"] >= policy.context_window * policy.context_fraction:
+                outcomes.note_degradation("context_finalize")
+                return False
             if ((policy.max_total_tokens is not None and spent["tokens"] >= policy.max_total_tokens)
                     or (policy.max_usd is not None and spent["usd"] >= policy.max_usd)):
                 outcomes.note_degradation("budget_finalize")

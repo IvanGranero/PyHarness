@@ -31,6 +31,8 @@ configuration and closes it with `await client.aclose()`). Replies are not strea
     final answer from the results so far (a `deadline_finalize` or `budget_finalize` degradation is recorded). The request
     that crosses a budget completes; a request already in flight runs to its own timeout, and a failed request is not retried
     after the deadline (`DeadlineExceeded`).
+  - `context_window` (tokens) with `context_fraction` (default 0.85) stops tool use before the model's window overflows:
+    once a request's measured input reaches that share, the model is asked for its final answer (`context_finalize`).
   - `ask_for` names the effects whose tools need the `approve` callback before every call (default: all but `read`, never
     approved by default); `deny` names effects whose tools cannot be registered.
 - `Compaction(max_tokens, keep_turns)` (or `Compaction.for_window(context_window, 0.7)`) shrinks a long `send()` history before

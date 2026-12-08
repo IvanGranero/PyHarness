@@ -34,11 +34,15 @@ class Policy:
     max_usd: float | None = None
     ask_for: frozenset[str] = APPROVAL_EFFECTS
     deny: frozenset[str] = frozenset()
+    context_window: int | None = None
+    context_fraction: float = 0.85
 
     def __post_init__(self) -> None:
         if self.max_tool_calls < 0:
             raise ValueError("max_tool_calls must be non-negative")
-        for name in ("deadline_s", "max_total_tokens", "max_usd"):
+        if not 0 < self.context_fraction < 1:
+            raise ValueError("context_fraction must be between 0 and 1")
+        for name in ("deadline_s", "max_total_tokens", "max_usd", "context_window"):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ValueError(f"{name} must be a positive number")
