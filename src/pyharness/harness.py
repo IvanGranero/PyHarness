@@ -23,12 +23,14 @@ from typing import Any, Protocol
 
 from pyharness import outcomes
 from pyharness.tool_dispatch import ToolHandler, invoke_tool_handler
-from pyharness.context import SUMMARY_PREFIX, SUMMARY_PROMPT, Compaction, estimate_tokens, split_for_compaction
+from pyharness.context import (
+    SUMMARY_PREFIX, SUMMARY_PROMPT, Compaction, digest_tool_outputs, estimate_tokens, split_for_compaction,
+)
 from pyharness.events import AgentRun, emit
 from pyharness.policy import EFFECTS, Policy
 from pyharness.tool_history import HistoryRecord
 from pyharness.tool_loop import LoopHooks
-from pyharness.tool_registry import TRUNCATED_OUTPUT, ToolRegistry
+from pyharness.tool_registry import ToolRegistry
 from pyharness.transcript import Transcript
 from pyharness.usage import TokenPricing, TokenTracker
 
@@ -174,6 +176,8 @@ class Session:
         self._transcript = Transcript(transcript) if transcript is not None else None
         self._history: list[dict[str, Any]] = self._transcript.load() if self._transcript else []
         self._sending = False
+        self._measured: tuple[int, int] | None = None  # (tokens of the last request, history length after that turn)
+        self._last_request_tokens = 0
 
     @property
     def history(self) -> list[dict[str, Any]]:
@@ -227,10 +231,12 @@ class Session:
 
             hooks = replace(hooks, validate_answer=recording)
         spent = {"tokens": 0, "usd": 0.0}
+        self._last_request_tokens = 0
 
         async def on_usage(usage: Mapping[str, Any]) -> None:
             spent["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             spent["usd"] += self._pricer.estimate_usage_cost(usage, model_name="session")
+            self._last_request_tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             emit("usage", **dict(usage))
 
         def may_dispatch() -> bool:
@@ -268,25 +274,54 @@ class Session:
             return (await self._converse([], prompt, label))[0]
         return AgentRun(turn)
 
+    def _history_tokens(self) -> int:
+        """The larger of the character estimate and the last request's measured size plus an estimate of what was added
+        since. The measurement counts what an estimate cannot see (tool schemas, the system prompt); the estimate guards a
+        provider that reports no usage or a low figure."""
+        estimate = estimate_tokens(self._history)
+        if self._measured is None or self._measured[1] > len(self._history):
+            return estimate
+        tokens, length = self._measured
+        return max(estimate, tokens + estimate_tokens(self._history[length:]))
+
     async def _compact(self) -> None:
-        if self.compaction is None or estimate_tokens(self._history) <= self.compaction.max_tokens:
+        if self.compaction is None:
+            return
+        before = self._history_tokens()
+        if before <= self.compaction.max_tokens:
             return
         keep = split_for_compaction(self._history, self.compaction.keep_turns)
         if keep == 0:
             return
-        before = estimate_tokens(self._history)
-        summary_text, _ = await self.model.generate_chat(
-            self.system, SUMMARY_PROMPT, {"max_tool_calls": 0}, None, preloaded_history=_records(self._history[:keep]))
-        if not summary_text.strip():
-            emit("compaction", compacted=False, reason="the model returned no summary", tokens=before)
+        older, kept = self._history[:keep], self._history[keep:]
+        # Tier 1: free. Old tool outputs shrink to a digest; if that is enough, no model is asked.
+        digested = digest_tool_outputs(older)
+        saved = estimate_tokens(older) - estimate_tokens(digested)
+        if before - saved <= self.compaction.max_tokens:
+            self._replace_history([*digested, *kept], before, tier=1, removed=0)
             return
-        kept = self._history[keep:]
+        # Tier 2: a structured summary. If it cannot be written, tier 1 stands.
+        reason = ""
+        try:
+            summary_text, _ = await self.model.generate_chat(
+                self.system, SUMMARY_PROMPT, {"max_tool_calls": 0}, None, preloaded_history=_records(digested))
+        except Exception as exc:  # noqa: BLE001 - cancellation is not an Exception and propagates
+            summary_text, reason = "", f"{type(exc).__name__}: {exc}"
+        if not summary_text.strip():
+            emit("compaction", compacted=False, reason=reason or "the model returned no summary", tokens=before)
+            outcomes.note_degradation("compaction_summary_failed")
+            self._replace_history([*digested, *kept], before, tier=1, removed=0)
+            return
         summary = {"role": "user", "content": SUMMARY_PREFIX + summary_text}
         # Two user messages in a row are refused by some providers: acknowledge the summary.
-        self._history = [summary, {"role": "assistant", "content": "Understood."}, *kept]
+        self._replace_history([summary, {"role": "assistant", "content": "Understood."}, *kept], before, tier=2, removed=keep)
+
+    def _replace_history(self, history: list[dict[str, Any]], before: int, *, tier: int, removed: int) -> None:
+        self._history = history
+        self._measured = None  # the measured size no longer describes this history
         if self._transcript:
             self._transcript.compacted(self._history)
-        emit("compaction", compacted=True, removed=keep, tokens=before, tokens_after=estimate_tokens(self._history))
+        emit("compaction", compacted=True, tier=tier, removed=removed, tokens=before, tokens_after=estimate_tokens(self._history))
 
     def send(self, message: str, *, label: str = "session") -> AgentRun:
         """Continue this session's conversation. One message at a time.
@@ -308,6 +343,7 @@ class Session:
                     self._history.extend(added)
                     if self._transcript:
                         self._transcript.append(added)
+                    self._measured = (self._last_request_tokens, len(self._history)) if self._last_request_tokens else None
             return result
 
         run = AgentRun(turn)

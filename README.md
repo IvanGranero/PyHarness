@@ -23,8 +23,21 @@ configuration and closes it with `await client.aclose()`). Replies are not strea
   cancels unfinished work and waits for cleanup.
 - `run()` starts an isolated conversation; `send()` continues session history, with one turn at a time. Optional
   JSONL transcripts reload history; treat transcript files as sensitive application data.
-- `Tool` supplies a name, description, JSON-schema parameters and a handler. Tools marked `mutating` require an
-  approval callback and are never approved by default. `Limits` bounds tool calls, tool output and (`deadline_s`) wall-clock time: once it has passed, no further request or tool call is made and the model is asked for its final answer from the results so far. A request already in flight runs to its own timeout, and a failed request is not retried after the deadline (`DeadlineExceeded`).
+- `Tool` supplies a name, description, JSON-schema parameters, a handler and its `effects` (`read` by default; `write`,
+  `exec`, `network`, `destructive`). `Policy` is the one guardrail input of a session:
+  - `max_tool_calls`, `tool_output_chars`, `conversation_tool_chars` bound tool use; every cap carries a `truncated` marker.
+  - `deadline_s`, `max_total_tokens` and `max_usd` (the last needs the session's `pricing`) bound a turn. They are checked
+    before every request and every tool call: when one is reached, no further tool call runs and the model is asked for its
+    final answer from the results so far (a `deadline_finalize` or `budget_finalize` degradation is recorded). The request
+    that crosses a budget completes; a request already in flight runs to its own timeout, and a failed request is not retried
+    after the deadline (`DeadlineExceeded`).
+  - `ask_for` names the effects whose tools need the `approve` callback before every call (default: all but `read`, never
+    approved by default); `deny` names effects whose tools cannot be registered.
+- `Compaction(max_tokens, keep_turns)` (or `Compaction.for_window(context_window, 0.7)`) shrinks a long `send()` history before
+  a turn, using the larger of a character estimate and the last request's measured tokens. Tier 1 replaces old tool outputs
+  with a marked digest; if that is not enough a structured summary is requested from the model; if that fails the digest
+  stands. The system prompt, the tools and the last `keep_turns` turns are never compacted. Compaction runs between turns,
+  not inside a turn's tool loop.
 - A model is anything with the `Model.generate_chat` method: `LLMClient` for a real provider, `ScriptedModel` for tests (it runs the same tool loop, so limits, deadlines and answer validation behave as in production). Usage is emitted as an event.
 - `pyharness.router`, `service`, `contracts`, `structured` and `tool_registry` also support existing integrations;
   configuration, prompts, keys, tier names and resource lifetimes belong to the host.
