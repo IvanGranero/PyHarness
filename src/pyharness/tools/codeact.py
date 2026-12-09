@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -89,11 +90,17 @@ class CodeActRunner:
         repository_root: str | Path | None,
         feedback: AdhocFeedbackStore | None = None,
         caller: str = "agent",
+        support_dir: str | Path | Callable[[], str | Path | None] | None = None,
+        program_limit: int | None = None,
     ) -> None:
         self.llm = llm
         self.repository_root = Path(repository_root) if repository_root else None
         self.feedback = feedback
         self.caller = caller
+        # Read-only helper files the host prepared for the snippets (a path, or a callable that returns one or None, called
+        # once per ``run``); ``program_limit`` is the most programs one call may run (the task's tool-call budget).
+        self.support_dir = support_dir
+        self.program_limit = program_limit
 
     def _record(self, tool: str, purpose: str, tool_input: str, result: dict[str, Any]) -> None:
         if self.feedback is None:
@@ -216,14 +223,21 @@ class CodeActRunner:
         context, context_cut = _clip(context, MAX_CONTEXT_CHARS)
         executions: list[dict[str, Any]] = []
         executions_cut = False
+        programs = 0
+        try:
+            support = self.support_dir() if callable(self.support_dir) else self.support_dir
+        except Exception:  # noqa: BLE001 - helpers are an aid: the programs still run without them
+            logger.warning("CodeAct support files are unavailable (%s)", self.caller, exc_info=True)
+            support = None
 
         def handler(name: str, arguments: Any) -> str:
-            nonlocal executions_cut
+            nonlocal executions_cut, programs
             if name != "run_python":
                 return json.dumps({"error": f"Tool '{name}' is not available to this agent."})
             code = str((arguments or {}).get("code") or "")
             run_purpose = str((arguments or {}).get("purpose") or purpose)
-            result = run_python(code, self.repository_root)
+            programs += 1
+            result = run_python(code, self.repository_root, support)
             self._record("run_python", run_purpose, code, result)
             if len(executions) < MAX_EXECUTIONS:
                 shown_code, code_cut = _clip(code, MAX_EXECUTION_CODE_CHARS)
@@ -232,6 +246,7 @@ class CodeActRunner:
                 executions.append({
                     "status": result.get("status"), "code": shown_code, "stdout": stdout, "stderr": stderr,
                     "truncated": bool(code_cut or out_cut or err_cut or result.get("truncated")),
+                    **({"failure_class": result["failure_class"]} if result.get("failure_class") else {}),
                 })
             else:
                 executions_cut = True
@@ -258,6 +273,11 @@ class CodeActRunner:
             except ValueError as exc:
                 result = self._failure(classify_failure(str(exc)), str(exc), executions, len(asked))
         result["truncated"] = bool(result.get("truncated") or question_cut or context_cut or executions_cut)
+        # Machine-readable: how many programs ran, whether the budget for them was used up, and whether a program was cut
+        # short by the sandbox's time or CPU limit (its output so far is in ``executions``).
+        result["programs_run"] = programs
+        result["budget_exhausted"] = bool(self.program_limit and programs >= self.program_limit)
+        result["timed_out_programs"] = sum(1 for item in executions if item.get("failure_class") == "timeout")
         self._record("codeact", purpose, numbered, {
             "status": result["status"], "failure_class": result.get("failure_class"),
             "results": [item["status"] for item in result["results"]],
