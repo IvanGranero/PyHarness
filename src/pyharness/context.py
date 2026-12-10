@@ -58,9 +58,10 @@ def estimate_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
 
 def split_for_compaction(history: Sequence[dict[str, Any]], keep_turns: int) -> int:
     """Index where the kept turns start. A turn starts at a user message, so a tool call is never split from its result.
-    A correction requested by the host (``correction``) belongs to the turn it corrects."""
+    A correction requested by the host (``correction``) and a message the user sent while a turn ran (``steering``)
+    belong to that turn."""
     starts = [index for index, message in enumerate(history)
-              if message.get("role") == "user" and not message.get("correction")]
+              if message.get("role") == "user" and not (message.get("correction") or message.get("steering"))]
     if keep_turns == 0:
         return len(history)
     return starts[-keep_turns] if len(starts) > keep_turns else 0

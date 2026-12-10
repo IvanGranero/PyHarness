@@ -12,6 +12,7 @@ file, starts no event loop and owns no model connection: the caller's loop and m
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
@@ -29,7 +30,7 @@ from pyharness.context import (
 from pyharness.events import AgentRun, emit
 from pyharness.policy import EFFECTS, Policy
 from pyharness.tool_history import HistoryRecord
-from pyharness.tool_loop import LoopHooks
+from pyharness.tool_loop import LoopHooks, Steering, SteeringMessage
 from pyharness.tool_registry import ToolRegistry
 from pyharness.transcript import Transcript
 from pyharness.usage import TokenPricing, TokenTracker
@@ -100,23 +101,27 @@ def _records(messages: Sequence[Mapping[str, Any]]) -> list[HistoryRecord]:
 
 
 def _turn_messages(prompt: str, trace: Sequence[Mapping[str, Any]], text: str | None,
-                   corrections: Sequence[tuple[str, str]] = ()) -> list[dict[str, Any]]:
-    """What a turn adds to the conversation: the prompt, each executed tool round, the answers the host's validator sent
-    back with its correction, and the answer (when there is one). A call that was skipped (budget or deadline) was never
-    part of the conversation and is left out. ``correction`` marks a user message the user did not write: compaction does
-    not count it as a new turn."""
+                   asides: Sequence[tuple[int, list[dict[str, Any]]]] = ()) -> list[dict[str, Any]]:
+    """What a turn adds to the conversation: the prompt, each executed tool round, and the answer (when there is one).
+    ``asides`` are the messages added inside the loop, in order, each with the number of tool rounds before it: an answer
+    the host's validator sent back with its ``correction`` (a user message the user did not write), and what the user said
+    while the turn ran (``steering``). Compaction counts neither as a new turn. A call that was skipped (budget or
+    deadline) was never part of the conversation and is left out."""
     messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
     rounds: dict[Any, list[Mapping[str, Any]]] = {}
     for action in trace:
         if action.get("executed", True) and action.get("output") is not None:
             rounds.setdefault(action.get("turn", 0), []).append(action)
-    for actions in rounds.values():
+    waiting = list(asides)
+    for turn, actions in rounds.items():
+        while waiting and waiting[0][0] < turn:
+            messages.extend(waiting.pop(0)[1])
         messages.append({"role": "assistant", "content": "", "tool_calls": [
             {"id": str(a["id"]), "name": a["name"], "arguments": dict(a["arguments"])} for a in actions]})
         messages.extend({"role": "tool", "tool_call_id": str(a["id"]), "name": a["name"], "content": a["output"]}
                         for a in actions)
-    for answer, problem in corrections:
-        messages.extend([{"role": "assistant", "content": answer}, {"role": "user", "content": problem, "correction": True}])
+    for _, added in waiting:
+        messages.extend(added)
     if text is not None:
         messages.append({"role": "assistant", "content": text})
     return messages
@@ -157,6 +162,8 @@ class Session:
         self.settings = dict(settings or {})
         self.approve = approve
         self.compaction = compaction
+        if hooks is not None and hooks.steering is not None:
+            raise ValueError("A session steers each run itself: use AgentRun.steer, not LoopHooks.steering")
         self.hooks = hooks
         self._definitions = [{"name": t.name, "description": t.description, "parameters": copy.deepcopy(dict(t.parameters))}
                              for t in tools]
@@ -242,23 +249,34 @@ class Session:
         if self._transcript:
             self._transcript.append(added)
 
-    async def _converse(self, prior: Sequence[Mapping[str, Any]], prompt: str, label: str) -> tuple[RunResult, list[dict[str, Any]]]:
+    async def _converse(self, prior: Sequence[Mapping[str, Any]], prompt: str, label: str,
+                        steering: Steering) -> tuple[RunResult, list[dict[str, Any]]]:
         """One turn over ``prior``. Returns the result and what the turn adds to the conversation, which is kept also
         when the turn fails (it then rides on the raised exception as ``added``)."""
         registry, handler = self._runtime()
         context_id = f"{label}-{uuid.uuid4().hex[:8]}"
         trace: list[dict[str, Any]] = []
 
-        corrections: list[tuple[str, str]] = []
-        hooks = self.hooks
-        if hooks is not None and hooks.validate_answer is not None:
+        asides: list[tuple[int, list[dict[str, Any]]]] = []
+
+        def keep_steering(message: SteeringMessage) -> None:
+            if message.status != "delivered":
+                return
+            answered = [] if message.answer is None else [{"role": "assistant", "content": message.answer}]
+            asides.append((message.turn, [*answered, {"role": "user", "content": message.text, "steering": True}]))
+
+        steering.listener = keep_steering
+        hooks = replace(self.hooks or LoopHooks(), steering=steering)
+        if hooks.validate_answer is not None:
             validate = hooks.validate_answer
 
             async def recording(answer: str, actions: Sequence[Mapping[str, Any]]) -> str | None:
                 problem = validate(answer, actions)
                 problem = await problem if inspect.isawaitable(problem) else problem
                 if isinstance(problem, str) and problem:
-                    corrections.append((answer, problem))
+                    asides.append((max((action.get("turn", 0) for action in actions), default=0),
+                                   [{"role": "assistant", "content": answer},
+                                    {"role": "user", "content": problem, "correction": True}]))
                 return problem
 
             hooks = replace(hooks, validate_answer=recording)
@@ -291,6 +309,7 @@ class Session:
             settings["deadline_s"] = self.policy.deadline_s
         emit("turn_start", messages=len(prior) + 1)
         text: str | None = None
+        ended = "the turn ended"
         try:
             with registry.evidence_session(), outcomes.track_context(context_id):
                 text, _ = await self.model.generate_chat(
@@ -299,16 +318,21 @@ class Session:
                     request_usage_callback=on_usage,
                 )
         except BaseException as exc:
-            exc.added = _turn_messages(prompt, trace, None, corrections)  # type: ignore[attr-defined]
+            ended = "cancelled" if isinstance(exc, asyncio.CancelledError) else "the turn failed"
+            exc.added = _turn_messages(prompt, trace, None, asides)  # type: ignore[attr-defined]
             raise
+        finally:
+            steering.close(ended)  # before the run's terminal event, so a listener hears what was not delivered
         emit("text", text=text)
-        return RunResult(text=text, tool_calls=trace, context_id=context_id), _turn_messages(prompt, trace, text, corrections)
+        return RunResult(text=text, tool_calls=trace, context_id=context_id), _turn_messages(prompt, trace, text, asides)
 
     def run(self, prompt: str, *, label: str = "session") -> AgentRun:
         """One isolated conversation. Cancellation propagates and always releases the conversation scope."""
+        steering = Steering()
+
         async def turn() -> RunResult:
-            return (await self._converse([], prompt, label))[0]
-        return AgentRun(turn)
+            return (await self._converse([], prompt, label, steering))[0]
+        return AgentRun(turn, steering)
 
     def _history_tokens(self) -> int:
         """The larger of the character estimate and the last request's measured size plus an estimate of what was added
@@ -360,17 +384,19 @@ class Session:
         emit("compaction", compacted=True, tier=tier, removed=removed, tokens=before, tokens_after=estimate_tokens(self._history))
 
     def send(self, message: str, *, label: str = "session") -> AgentRun:
-        """Continue this session's conversation. One message at a time.
+        """Continue this session's conversation. One message at a time; to reach the one being answered, use
+        ``AgentRun.steer``.
 
         Whatever a failed or cancelled turn completed (the message and finished tool rounds) stays in the history."""
         if self._sending:
             raise RuntimeError("This session is still answering the previous message")
         self._sending = True
+        steering = Steering()
 
         async def turn() -> RunResult:
             await self._compact()
             try:
-                result, added = await self._converse(self._history, message, label)
+                result, added = await self._converse(self._history, message, label, steering)
             except BaseException as exc:
                 added = getattr(exc, "added", [{"role": "user", "content": message}])
                 raise
@@ -382,6 +408,6 @@ class Session:
                     self._measured = (self._last_request_tokens, len(self._history)) if self._last_request_tokens else None
             return result
 
-        run = AgentRun(turn)
+        run = AgentRun(turn, steering)
         run._task.add_done_callback(lambda _: setattr(self, "_sending", False))
         return run

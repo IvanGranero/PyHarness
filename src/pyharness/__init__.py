@@ -7,6 +7,7 @@ tools, ``pyharness.router`` / ``pyharness.service`` named prompt tasks over mode
 from .events import AgentEvent, AgentRun
 from .harness import Model, RunResult, Session, Tool
 from .policy import Policy
-from .tool_loop import LoopHooks
+from .tool_loop import LoopHooks, Steering, SteeringMessage
 
-__all__ = ["AgentEvent", "AgentRun", "LoopHooks", "Model", "Policy", "RunResult", "Session", "Tool"]
+__all__ = ["AgentEvent", "AgentRun", "LoopHooks", "Model", "Policy", "RunResult", "Session", "Steering", "SteeringMessage",
+           "Tool"]

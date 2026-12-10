@@ -76,6 +76,9 @@ class _ScriptedConversation:
     def append_feedback(self, reply: Reply, message: str) -> None:
         self.messages.extend([{"role": "assistant", "content": reply.text}, {"role": "user", "content": message}])
 
+    def append_user(self, message: str) -> None:
+        self.messages.append({"role": "user", "content": message})
+
     async def finalize(self, notice: str) -> tuple[str, ScriptedReply]:
         response = await self._ask([*self.messages, {"role": "user", "content": notice}], ())
         return response.text or "", response

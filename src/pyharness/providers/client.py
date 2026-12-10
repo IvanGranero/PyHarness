@@ -1109,6 +1109,11 @@ class LLMClient:
         usage_token = self._usage_observer.set(request_usage_callback)
         deadline_token = outcomes.set_deadline(float(settings["deadline_s"]) if settings.get("deadline_s") is not None else None)
 
+        def with_steering(base: Sequence[ChatMessage]) -> list[ChatMessage]:
+            """``base`` plus what the user said during the loop, which only the loop's own conversation holds."""
+            said = hooks.steering.delivered_text() if hooks is not None and hooks.steering is not None else ""
+            return [*base, {"role": "user", "content": said}] if said else list(base)
+
         try:
             if tools and tool_handler:
                 single = single_tool_call
@@ -1182,7 +1187,7 @@ class LLMClient:
                     text = wire.chat_message(response_obj).get("content") or ""
             if outcomes.normalize_finish_reason(outcomes.finish_reason_of(response_obj)) == "length":
                 text, response_obj = await self._recover_truncation(
-                    client=client, client_key=client_key, system_prompt=request_system, messages=messages,
+                    client=client, client_key=client_key, system_prompt=request_system, messages=with_steering(messages),
                     tool_actions=tool_actions, text=text if isinstance(text, str) else "",
                     response=response_obj, request_kwargs=request_kwargs,
                 )
@@ -1193,7 +1198,7 @@ class LLMClient:
             if tool_trace is not None:
                 tool_trace.extend(tool_actions)
             self._audit_log(
-                audit_messages,
+                with_steering(audit_messages),
                 "",
                 context_id,
                 tool_actions,
@@ -1207,6 +1212,7 @@ class LLMClient:
             self._active_audit_attempts.reset(audit_token)
             self._usage_observer.reset(usage_token)
             outcomes.reset_deadline(deadline_token)
+        audit_messages = with_steering(audit_messages)
 
         completion_status = outcomes.normalize_finish_reason(outcomes.finish_reason_of(response_obj))
         if (not isinstance(text, str) or not text.strip()) and tool_actions and completion_status != "length":

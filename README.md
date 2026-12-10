@@ -51,6 +51,29 @@ configuration and closes it with `await client.aclose()`). Replies are not strea
 The documented top-level exports and integration modules are alpha APIs: preserve compatibility when possible, but
 they are not yet covered by a stable-version guarantee. Modules or underscored names not documented here are internal.
 
+## Steering a running turn
+
+Send a message to a turn while it runs, to correct it, redirect it or give it more information:
+
+```python
+run = session.send("find the bug")
+...
+message = run.steer("the length comes from the network")   # on the run's event loop
+await run
+print(message.status, message.reason)                       # "delivered", or "undelivered" and why
+```
+
+- The message is added as a user turn after the tool results and before the next model request. It is only appended, so a
+  cached prompt prefix stays valid.
+- One that arrives while the model writes its answer is sent after that answer, and the model answers again.
+- One that arrives during the tool-free request made when a budget ends, or after the turn, is `undelivered` with the
+  reason. Tasks without tools and `single_tool_call` tasks cannot be steered.
+- Every outcome is a `steering` event. Delivered messages are kept in the history and transcript, marked `steering`.
+- Without a `Session`, pass `LoopHooks(steering=Steering(listener))` and call `put(text)`; `close(reason)` settles what is
+  left when the conversation is over. A conversation that is started again needs a new `Steering`.
+- Only the host steers: never pass tool output or model output to it. Steering grants nothing; tools, policy and approval
+  are unchanged. From another thread, use `loop.call_soon_threadsafe(run.steer, text)`.
+
 ## Loop hooks
 
 `LoopHooks` is the host's policy for one tool loop. Pass it as `hooks=` to `Session`, `LLMClient.generate_chat`,
@@ -61,6 +84,7 @@ they are not yet covered by a stable-version guarantee. Modules or underscored n
 | `validate_answer(text, tool_actions)` | `None` | Checks an answer. `None` or `""` accepts it; another string is sent back as one user turn in the same conversation. May be `async`. |
 | `max_answer_repairs` | `2` | How many corrections may be requested. The answer after the last one is returned unchecked. |
 | `finish_notice` | `None` | Replaces the instruction sent when the tool-call budget, the tool-output budget or the deadline ends, exactly as written. |
+| `steering` | `None` | A `Steering` queue: messages the user sends while the loop runs (see below). |
 
 - `tool_actions` is a copy of the tool calls so far, each with `name`, `arguments`, `output` and `executed`.
 - A correction consumes no tool call. The model may call tools again if budget remains.

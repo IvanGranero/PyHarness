@@ -13,6 +13,7 @@ import copy
 import inspect
 import json
 import logging
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -52,6 +53,75 @@ class RetryRepliesExceeded(RuntimeError):
 AnswerValidator = Callable[[str, Sequence[Mapping[str, Any]]], "str | None | Awaitable[str | None]"]
 
 
+@dataclass
+class SteeringMessage:
+    """One message of the user to a running conversation. ``status`` is ``pending``, ``delivered`` or ``undelivered``."""
+
+    id: str
+    text: str
+    status: str = "pending"
+    turn: int = 0  # tool rounds completed when it was delivered
+    answer: str | None = None  # the final answer it was sent after, when it made the model answer again
+    reason: str = ""  # why it was not delivered
+
+
+class Steering:
+    """What the user says to one conversation while it runs.
+
+    ``put`` queues a message; the tool loop sends it as a user turn before its next request, after the tool results. A
+    message that arrives while the model writes its answer is sent after that answer and the model answers again. Every
+    message ends ``delivered`` or ``undelivered`` with a reason: ``close`` settles what is still pending, and a ``put``
+    after it is returned ``undelivered``. Each outcome is emitted as a ``steering`` event and passed to ``listener``.
+
+    Only the host calls ``put``; never pass it tool output or model output. It belongs to the event loop that runs the
+    conversation: from another thread, use ``loop.call_soon_threadsafe``."""
+
+    def __init__(self, listener: Callable[[SteeringMessage], None] | None = None) -> None:
+        self.listener = listener
+        self.messages: list[SteeringMessage] = []
+        self.closed = ""  # why no more messages can be delivered
+
+    def put(self, text: str, id: str | None = None) -> SteeringMessage:
+        if not text or not text.strip():
+            raise ValueError("A steering message needs text")
+        message = SteeringMessage(id or uuid.uuid4().hex[:8], text)
+        self.messages.append(message)
+        if self.closed:
+            self._settle(message, "undelivered", reason=self.closed)
+        return message
+
+    @property
+    def pending(self) -> list[SteeringMessage]:
+        return [message for message in self.messages if message.status == "pending"]
+
+    def take(self, turn: int, answer: str | None = None) -> str:
+        """The pending messages as one user turn, marked delivered. For the tool loop."""
+        taken = self.pending
+        for index, message in enumerate(taken):
+            self._settle(message, "delivered", turn=turn, answer=answer if index == 0 else None)
+        return "\n\n".join(message.text for message in taken)
+
+    def delivered_text(self) -> str:
+        return "\n\n".join(message.text for message in self.messages if message.status == "delivered")
+
+    def close(self, reason: str) -> None:
+        if self.closed:
+            return
+        self.closed = reason
+        for message in self.pending:
+            self._settle(message, "undelivered", reason=reason)
+
+    def _settle(self, message: SteeringMessage, status: str, *, turn: int = 0, answer: str | None = None,
+                reason: str = "") -> None:
+        message.status, message.turn, message.answer, message.reason = status, turn, answer, reason
+        emit("steering", id=message.id, status=status, turn=turn, reason=reason, text=message.text)
+        if self.listener is not None:
+            try:
+                self.listener(message)
+            except Exception:  # noqa: BLE001 - an observer must not end the conversation
+                logger.exception("The steering listener failed")
+
+
 @dataclass(frozen=True)
 class LoopHooks:
     """A host's policy for one tool loop. Every field is optional; hooks are passed unchanged down to ``run_tool_loop``.
@@ -64,11 +134,14 @@ class LoopHooks:
     reported. Cancellation propagates. The answer of the tool-free request made when a budget ends is not validated.
 
     ``finish_notice`` replaces the built-in instruction sent when the tool-call budget, the tool-output budget or the
-    wall-clock deadline (``outcomes.set_deadline``) ends. It is sent exactly as written."""
+    wall-clock deadline (``outcomes.set_deadline``) ends. It is sent exactly as written.
+
+    ``steering`` carries messages the user sends while the loop runs (see ``Steering``)."""
 
     validate_answer: AnswerValidator | None = None
     max_answer_repairs: int = MAX_ANSWER_REPAIRS
     finish_notice: str | None = None
+    steering: Steering | None = None
 
     def __post_init__(self) -> None:
         if self.max_answer_repairs < 0:
@@ -124,6 +197,10 @@ class ToolLoopAdapter(Protocol):
     # Optional. Required only when the hooks have a ``validate_answer``:
     # def append_feedback(self, reply: Reply, message: str) -> None:
     #     """Add the model's answer and a user message asking for a correction to the conversation (append-only)."""
+    #
+    # Required, with ``append_feedback``, only when the hooks have ``steering``:
+    # def append_user(self, message: str) -> None:
+    #     """Add a user message before the next request, after any tool results (append-only)."""
 
 
 async def run_single_call(
@@ -184,10 +261,13 @@ async def run_tool_loop(
     calls run in order and skipped calls are recorded but do not enter the provider transcript.
 
     ``hooks`` is the host's policy (see ``LoopHooks``); a ``validate_answer`` needs an adapter with
-    ``append_feedback``."""
+    ``append_feedback``, ``steering`` one with ``append_feedback`` and ``append_user``."""
     hooks = hooks or LoopHooks()
     if hooks.validate_answer is not None and not hasattr(adapter, "append_feedback"):
         raise TypeError("validate_answer needs an adapter with append_feedback")
+    steering = hooks.steering
+    if steering is not None and not (hasattr(adapter, "append_user") and hasattr(adapter, "append_feedback")):
+        raise TypeError("steering needs an adapter with append_user and append_feedback")
     calls_used = 0
     repairs = 0
     resends = 0
@@ -200,18 +280,28 @@ async def run_tool_loop(
     # and forces an early finalize the moment a round repeats prior evidence verbatim.
     budget = AdaptiveToolBudget(max_tool_calls, **adaptive_budget) if adaptive_budget is not None else None
 
+    def deliver_steering() -> None:
+        if steering is not None and steering.pending:
+            adapter.append_user(steering.take(turn))
+
+    async def finalize(notice: str) -> tuple[str, Any, list[dict[str, Any]]]:
+        deliver_steering()
+        text, final_response = await adapter.finalize(notice)
+        if steering is not None:
+            steering.close("arrived during the final tool-free request")
+        return text, final_response, tool_actions
+
     while True:
+        deliver_steering()
         limit = budget.max_calls if budget is not None else max_tool_calls
         remaining = max(0, limit - calls_used)
         if outcomes.deadline_passed():
             outcomes.note_degradation("deadline_finalize")
-            text, final_response = await adapter.finalize(hooks.finish_notice or DEADLINE_NOTICE)
-            return text, final_response, tool_actions
+            return await finalize(hooks.finish_notice or DEADLINE_NOTICE)
         if can_dispatch is not None and (not remaining or not can_dispatch()):
             notice = hooks.finish_notice or (
                 OUTPUT_LIMIT_NOTICE if remaining else TOOL_LIMIT_NOTICE.format(limit=limit))
-            text, final_response = await adapter.finalize(notice)
-            return text, final_response, tool_actions
+            return await finalize(notice)
         try:
             response = await adapter.send(
                 request_kwargs if answer_effort else effort_kwargs, remaining, bool(round_effort and not answer_effort)
@@ -244,6 +334,10 @@ async def run_tool_loop(
                     emit("answer_rejected", repair=repairs, limit=hooks.max_answer_repairs, message=problem)
                     answer_effort = True  # the corrected answer is written at the task's effort
                     continue
+            if steering is not None and steering.pending:  # it arrived while this answer was written
+                adapter.append_feedback(reply, steering.take(turn, answer=reply.text))
+                answer_effort = True
+                continue
             return reply.text, response, tool_actions
         answer_effort = False
         turn += 1
@@ -285,5 +379,4 @@ async def run_tool_loop(
             limit = budget.max_calls
         elif calls_used < max_tool_calls:
             continue
-        text, final_response = await adapter.finalize(hooks.finish_notice or TOOL_LIMIT_NOTICE.format(limit=limit))
-        return text, final_response, tool_actions
+        return await finalize(hooks.finish_notice or TOOL_LIMIT_NOTICE.format(limit=limit))

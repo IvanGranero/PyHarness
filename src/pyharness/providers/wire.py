@@ -539,6 +539,9 @@ class _ChatLoop:
         self.conversation.append({"role": "assistant", "content": reply.text})
         self.conversation.append({"role": "user", "content": message})
 
+    def append_user(self, message: str) -> None:
+        self.conversation.append({"role": "user", "content": message})
+
     async def finalize(self, notice: str) -> tuple[str, Any]:
         final_messages = [*self.conversation, {"role": "user", "content": notice}]
         finalize_kwargs = {key: value for key, value in self.request_kwargs.items() if key != "parallel_tool_calls"}
@@ -646,6 +649,16 @@ class _AnthropicLoop:
         self.conversation.append({"role": "assistant", "content": self._content})
         self.conversation.append({"role": "user", "content": message})
 
+    def append_user(self, message: str) -> None:
+        # Into the last user message (after its tool results), so roles keep alternating and no cached block changes.
+        last = self.conversation[-1] if self.conversation else None
+        if last is None or last.get("role") != "user":
+            self.conversation.append({"role": "user", "content": message})
+            return
+        content = last.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) and content else list(content or [])
+        self.conversation[-1] = {**last, "content": [*blocks, {"type": "text", "text": message}]}
+
     async def finalize(self, notice: str) -> tuple[str, Any]:
         final_messages = [*self._request_messages(None), {"role": "user", "content": notice}]
         finalize_kwargs = dict(self.request_kwargs)
@@ -729,6 +742,10 @@ class _ResponsesLoop:
     def append_feedback(self, reply: Reply, message: str) -> None:
         # The answer is already in the server-side conversation (``previous_id``): only the correction is sent next.
         self.pending = [{"role": "user", "content": message}]
+
+    def append_user(self, message: str) -> None:
+        # Sent with whatever is pending: the function call outputs of the last response, or the first prompt.
+        self.pending = [*self.pending, {"role": "user", "content": message}]
 
     async def finalize(self, notice: str) -> tuple[str, Any]:
         # The pending outputs MUST be included: continuing via previous_response_id while the last response has

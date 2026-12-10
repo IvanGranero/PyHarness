@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # turn_start, text, tool_start, tool_end, approval_request, approval, usage, retry, compaction, answer_rejected,
-# answer_validator_error, then one terminal kind.
+# answer_validator_error, steering, then one terminal kind.
 TERMINAL_EVENTS = frozenset({"done", "error", "cancelled"})
 
 
@@ -43,7 +43,8 @@ def emit(kind: str, **data: Any) -> None:
 class AgentRun:
     """One running conversation turn. Create it inside a running event loop."""
 
-    def __init__(self, operation: Callable[[], Awaitable[Any]]) -> None:
+    def __init__(self, operation: Callable[[], Awaitable[Any]], steering: Any = None) -> None:
+        self._steering = steering  # a ``tool_loop.Steering``, when the run can be steered
         self._events: deque[AgentEvent] = deque()
         self._changed = asyncio.Event()
         self._closed = False
@@ -80,7 +81,16 @@ class AgentRun:
         finally:
             _sink.reset(token)
 
+    def steer(self, text: str) -> Any:
+        """Send the running turn a message from the user; it is added before the next model request. Returns the
+        ``SteeringMessage``, whose ``status`` says whether it was delivered. Call it on the run's event loop."""
+        if self._steering is None:
+            raise RuntimeError("This run cannot be steered")
+        return self._steering.put(text)
+
     def _finished(self, task: asyncio.Task) -> None:
+        if self._steering is not None:
+            self._steering.close("cancelled" if task.cancelled() else "the turn ended")
         if task.cancelled():
             self._close(AgentEvent("cancelled"))  # cancelled before it started
         elif task.exception() is not None:
