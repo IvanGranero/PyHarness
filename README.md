@@ -129,6 +129,9 @@ Replies are not streamed, so it bounds the wait for the reply.
 
 ## Changes
 
+- Added `pyharness.sandbox.Sandbox` and `tools.workspace.workspace_tools`. Fixed `workspace_write_tools`, which raised
+  `TypeError`. `grep` and `read` accept Latin-1 files and files of any size; `grep` stops after 30 s or at its result
+  limit and resumes with `after=next_after`.
 - Added `task_model` on the services, `Compaction.summarizer`/`prompt`, `Session.call_tool` and `Session.add_exchange`; `execute_task` takes `can_dispatch`.
 - Added `LoopHooks`, `RequestOptions` and the `tool_round_timeout` model setting.
 - The built-in notices sent when the tool budget ends, or after a tool call written as text, no longer ask for JSON.
@@ -136,10 +139,16 @@ Replies are not streamed, so it bounds the wait for the reply.
 
 ## Trust and safety
 
-No workspace tools are enabled automatically. Opt-in shell commands execute with the operating-system user's
-permissions; a workspace root is not a shell sandbox. CodeAct's Python subprocess has best-effort restrictions, not a
-security boundary against hostile code. Approval grants permission; it does not isolate a tool. Supply only authorized
-tools, run untrusted work in an independently secured environment, and protect credentials, logs and transcripts.
+No workspace tools are enabled automatically. `workspace_tools(root)` runs `shell` in a bubblewrap sandbox where this
+system offers one (Linux with `bwrap` and user namespaces): the command sees system programs, the workspace (read-only
+unless `write=True`) and a private `/tmp`, with no network and none of the host's environment variables. Such a
+read-only shell runs without approval. Where there is no sandbox, commands execute with the operating-system user's
+permissions, and the tool's effects make a session require an `approve` callback and ask before every call.
+`workspace_write_tools(root)` without a `sandbox` argument is always unprotected.
+
+CodeAct's Python subprocess has best-effort restrictions, not a security boundary against hostile code. Approval grants
+permission; it does not isolate a tool. Supply only authorized tools and protect credentials, logs and transcripts:
+anything inside the workspace can be read.
 
 ## Contributing
 
