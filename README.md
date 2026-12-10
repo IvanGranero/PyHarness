@@ -40,6 +40,12 @@ configuration and closes it with `await client.aclose()`). Replies are not strea
   with a marked digest; if that is not enough a structured summary is requested from the model; if that fails the digest
   stands. The system prompt, the tools and the last `keep_turns` turns are never compacted. Compaction runs between turns,
   not inside a turn's tool loop. `Compaction(summarizer=..., prompt=...)` lets the host write the summary with a model of its own.
+- `Session(..., unavailable=callback)` offers only what applies right now: `callback()` returns `{tool name: reason}` for
+  the tools that cannot be used. It is asked once when a turn starts and once per `call_tool`. The model is offered the
+  other tools in their registered order; a call to a named tool is refused with the reason (a `tool_unavailable` event,
+  then the usual refused tool result), before any approval is asked. Naming an unregistered tool, or an exception from
+  the callback, fails the turn or call. Providers key their prompt cache on the tool list, so keep tools that are always
+  offered first.
 - `session.call_tool(name, arguments, prompt=...)` runs one tool without a model through the session's guards, approval, caps and events;
   `session.add_exchange(user, assistant)` records an answer the host produced itself.
 - `llm_service.task_model("task", variables=...)` (also on `TieredLLMService`) is a catalog task as a `Model`: a `Session` on it uses
@@ -153,6 +159,7 @@ Replies are not streamed, so it bounds the wait for the reply.
 
 ## Changes
 
+- Added `Session(..., unavailable=...)` to offer only the tools that apply in the host's current state and refuse the rest.
 - Added `pyharness.access.Access`: the host's rules (allow, ask, deny) and an `ask` callback for the workspace tools.
   `read` and `write`/`edit` handlers are now coroutines.
 - Removed CodeAct (`tools/codeact.py`, `tools/python_sandbox.py`): an agent runs code with `bash` in the sandbox.

@@ -151,7 +151,11 @@ class Session:
         transcript: str | Path | None = None,
         compaction: Compaction | None = None,
         hooks: LoopHooks | None = None,
+        unavailable: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
+        """``unavailable`` names the tools that cannot be used right now, each with a reason for the caller. It is asked
+        once when a turn starts and once per ``call_tool``: the model is offered the other tools, in their registered
+        order, and a call to a named tool is refused with its reason. Naming an unregistered tool is an error."""
         self.model = model
         self.policy = policy
         if policy.max_usd is not None and pricing is None:
@@ -165,6 +169,7 @@ class Session:
         if hooks is not None and hooks.steering is not None:
             raise ValueError("A session steers each run itself: use AgentRun.steer, not LoopHooks.steering")
         self.hooks = hooks
+        self.unavailable = unavailable
         self._definitions = [{"name": t.name, "description": t.description, "parameters": copy.deepcopy(dict(t.parameters))}
                              for t in tools]
         self._handlers = {t.name: t.handler for t in tools}
@@ -191,7 +196,21 @@ class Session:
         """A copy of the conversation ``send`` continues (without the system message)."""
         return copy.deepcopy(self._history)
 
-    async def _refusal(self, name: str, arguments: Mapping[str, Any]) -> str | None:
+    def _unavailable(self) -> dict[str, str]:
+        """The host's answer for now: ``{tool name: reason}``. A callback that raises fails the turn or call; the session
+        does not guess whether a tool may run."""
+        if self.unavailable is None:
+            return {}
+        reasons = dict(self.unavailable())
+        unknown = sorted(set(reasons) - set(self._handlers))
+        if unknown:
+            raise ValueError("unavailable() named tools this session does not have: " + ", ".join(unknown))
+        return {name: str(reason or f"'{name}' is not available now.") for name, reason in reasons.items()}
+
+    async def _refusal(self, name: str, arguments: Mapping[str, Any], unavailable: Mapping[str, str]) -> str | None:
+        if name in unavailable:
+            emit("tool_unavailable", name=name, reason=unavailable[name])
+            return unavailable[name]
         if name not in self._approval:
             return None
         emit("approval_request", name=name, arguments=dict(arguments))
@@ -200,9 +219,9 @@ class Session:
         emit("approval", name=name, approved=approved is True)
         return None if approved is True else f"The user did not approve this '{name}' call."
 
-    def _runtime(self) -> tuple[ToolRegistry, Callable[[str, Mapping[str, Any]], Awaitable[str]]]:
-        """The registry and the dispatching handler a turn, or a direct call, runs its tools through: guards, output
-        limits, cache, approval and events are the same for both."""
+    def _runtime(self, unavailable: Mapping[str, str]) -> tuple[ToolRegistry, Callable[[str, Mapping[str, Any]], Awaitable[str]]]:
+        """The registry and the dispatching handler a turn, or a direct call, runs its tools through: availability,
+        guards, output limits, cache, approval and events are the same for both."""
         schemas = {d["name"]: d["parameters"] for d in self._definitions}
         registry = ToolRegistry(
             self._definitions, self._handlers,
@@ -213,7 +232,7 @@ class Session:
         registry.cacheable_tools = self._cacheable
 
         async def handler(name: str, arguments: Mapping[str, Any]) -> str:
-            refusal = await self._refusal(name, arguments)
+            refusal = await self._refusal(name, arguments, unavailable)
             emit("tool_start", name=name, arguments=dict(arguments))
             if refusal is None:
                 output = await invoke_tool_handler(registry.call, name, dict(arguments))
@@ -225,14 +244,14 @@ class Session:
         return registry, handler
 
     async def call_tool(self, name: str, arguments: Mapping[str, Any], *, prompt: str | None = None) -> str:
-        """Run one tool without a model, through the same registry, guards, approval, output caps and events as a turn,
-        and return its output (an unknown, refused or failing call is the same JSON error a model would be shown).
+        """Run one tool without a model, through the same availability, registry, guards, approval, output caps and events
+        as a turn, and return its output (an unknown, refused or failing call is the same JSON error a model would be shown).
 
         With ``prompt``, the call is recorded in the conversation as that user message and the output as the answer, so
         later turns see it. Without it, nothing is recorded. One call or turn at a time."""
         if self._sending:
             raise RuntimeError("This session is still answering the previous message")
-        registry, handler = self._runtime()
+        registry, handler = self._runtime(self._unavailable())
         with registry.evidence_session():
             output = await handler(name, dict(arguments))
         if prompt is not None:
@@ -253,7 +272,8 @@ class Session:
                         steering: Steering) -> tuple[RunResult, list[dict[str, Any]]]:
         """One turn over ``prior``. Returns the result and what the turn adds to the conversation, which is kept also
         when the turn fails (it then rides on the raised exception as ``added``)."""
-        registry, handler = self._runtime()
+        unavailable: dict[str, str] = {}  # filled when the turn starts: what is offered and what may run agree
+        registry, handler = self._runtime(unavailable)
         context_id = f"{label}-{uuid.uuid4().hex[:8]}"
         trace: list[dict[str, Any]] = []
 
@@ -311,9 +331,11 @@ class Session:
         text: str | None = None
         ended = "the turn ended"
         try:
+            unavailable.update(self._unavailable())
+            offered = [d for d in self._definitions if d["name"] not in unavailable]
             with registry.evidence_session(), outcomes.track_context(context_id):
                 text, _ = await self.model.generate_chat(
-                    self.system, prompt, settings, context_id, tools=self._definitions, tool_handler=handler,
+                    self.system, prompt, settings, context_id, tools=offered, tool_handler=handler,
                     preloaded_history=_records(prior), tool_trace=trace, hooks=hooks, can_dispatch=may_dispatch,
                     request_usage_callback=on_usage,
                 )

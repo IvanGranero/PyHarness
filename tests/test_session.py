@@ -24,6 +24,11 @@ def tool(handler, *, effects=frozenset({"read"}), cacheable=False):
     )
 
 
+def named(*names):
+    return [Tool(name=name, description=name, parameters={"type": "object", "properties": {}, "required": []},
+                 handler=lambda: "ok") for name in names]
+
+
 class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_and_result(self):
         session = Session(ScriptedModel([call(), "finished"]), [tool(lambda: {"value": 7})])
@@ -172,6 +177,68 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("truncated", output)
         self.assertIn("error", json.loads(await capped.call_tool("missing", {})))     # unknown tool: the model's error shape
         self.assertIn("error", json.loads(await capped.call_tool("inspect", {"extra": 1})))  # invalid arguments
+
+    async def test_unavailable_tools_are_not_offered_and_the_order_is_kept(self):
+        hidden = {"b": "b needs a running job.", "d": "d needs a table."}
+        asked = []
+
+        def unavailable():
+            asked.append(True)
+            return hidden
+
+        model = ScriptedModel([call(name="a"), "done", "again"])
+        session = Session(model, named("a", "b", "c", "d"), unavailable=unavailable)
+        await session.send("one")
+        self.assertEqual(model.requests[0]["tools"], ["a", "c"])
+        self.assertEqual(model.requests[1]["tools"], ["a", "c"])      # one answer holds for the whole turn
+        self.assertEqual(len(asked), 1)
+        hidden.clear()
+        await session.send("two")
+        self.assertEqual(model.requests[2]["tools"], ["a", "b", "c", "d"])
+        self.assertEqual(len(asked), 2)
+
+    async def test_a_call_to_an_unavailable_tool_is_refused_with_the_reason(self):
+        called, asked_to_approve = [], []
+        write = Tool(name="inspect", description="d", parameters={"type": "object", "properties": {}, "required": []},
+                     handler=lambda: called.append(True), effects=frozenset({"write"}))
+        session = Session(ScriptedModel([call(), "done"]), [write, *named("other")],
+                          unavailable=lambda: {"inspect": "No job is running."},
+                          approve=lambda name, arguments: asked_to_approve.append(name) or True)
+        events = []
+        async with session.send("go") as run:
+            async for event in run:
+                events.append(event)
+            result = await run
+        self.assertEqual(json.loads(result.tool_calls[0]["output"]), {"error": "No job is running.", "executed": False})
+        refused = [e.data for e in events if e.kind == "tool_unavailable"]
+        self.assertEqual(refused, [{"name": "inspect", "reason": "No job is running."}])
+        self.assertIn("tool_end", [e.kind for e in events])
+        direct = json.loads(await session.call_tool("inspect", {}, prompt="inspect it"))
+        self.assertEqual(direct, {"error": "No job is running.", "executed": False})
+        self.assertIn("No job is running.", session.history[-1]["content"])
+        self.assertEqual((called, asked_to_approve), ([], []))
+
+    async def test_availability_names_must_be_registered_and_failures_are_not_guessed(self):
+        model = ScriptedModel([])
+        session = Session(model, named("a"), unavailable=lambda: {"typo": "x"})
+        with self.assertRaisesRegex(ValueError, "typo"):
+            await session.send("go")
+        with self.assertRaisesRegex(ValueError, "typo"):
+            await session.call_tool("a", {})
+        self.assertEqual(model.requests, [])                          # nothing was offered on a guess
+        with self.assertRaisesRegex(ValueError, "typo"):
+            await session.send("the session is usable again")
+        default = Session(ScriptedModel([]), named("a"), unavailable=lambda: {"a": ""})
+        self.assertIn("'a' is not available now.", await default.call_tool("a", {}))
+
+    async def test_availability_is_per_session(self):
+        first_model, second_model = ScriptedModel(["x"]), ScriptedModel(["y"])
+        tools = named("a", "b")
+        first = Session(first_model, tools, unavailable=lambda: {"a": "no"})
+        second = Session(second_model, tools)
+        await first.send("go")
+        await second.send("go")
+        self.assertEqual((first_model.requests[0]["tools"], second_model.requests[0]["tools"]), (["b"], ["a", "b"]))
 
     async def test_call_tool_and_add_exchange_wait_for_a_running_turn_and_reach_the_transcript(self):
         gate = asyncio.Event()
