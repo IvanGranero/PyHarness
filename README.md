@@ -129,6 +129,11 @@ Replies are not streamed, so it bounds the wait for the reply.
 
 ## Changes
 
+- Added `pyharness.access.Access`: the host's rules (allow, ask, deny) and an `ask` callback for the workspace tools.
+  `read` and `write`/`edit` handlers are now coroutines.
+- Removed CodeAct (`tools/codeact.py`, `tools/python_sandbox.py`): an agent runs code with `bash` in the sandbox.
+  `workspace_tools` is now `read` and `bash` (plus `write`, `edit`); `shell` is renamed `bash`; `find` and `ls` are gone;
+  long command output keeps its beginning and end.
 - Added `pyharness.sandbox.Sandbox` and `tools.workspace.workspace_tools`. Fixed `workspace_write_tools`, which raised
   `TypeError`. `grep` and `read` accept Latin-1 files and files of any size; `grep` stops after 30 s or at its result
   limit and resumes with `after=next_after`.
@@ -139,16 +144,36 @@ Replies are not streamed, so it bounds the wait for the reply.
 
 ## Trust and safety
 
-No workspace tools are enabled automatically. `workspace_tools(root)` runs `shell` in a bubblewrap sandbox where this
+No workspace tools are enabled automatically. `workspace_tools(root)` runs `bash` in a bubblewrap sandbox where this
 system offers one (Linux with `bwrap` and user namespaces): the command sees system programs, the workspace (read-only
 unless `write=True`) and a private `/tmp`, with no network and none of the host's environment variables. Such a
-read-only shell runs without approval. Where there is no sandbox, commands execute with the operating-system user's
+read-only `bash` runs without approval. Where there is no sandbox, commands execute with the operating-system user's
 permissions, and the tool's effects make a session require an `approve` callback and ask before every call.
 `workspace_write_tools(root)` without a `sandbox` argument is always unprotected.
 
-CodeAct's Python subprocess has best-effort restrictions, not a security boundary against hostile code. Approval grants
+Approval grants
 permission; it does not isolate a tool. Supply only authorized tools and protect credentials, logs and transcripts:
 anything inside the workspace can be read.
+
+### Authorization
+
+Without an `access` argument the file tools refuse any path outside their root. A host that wants to decide, or to let
+the user decide, passes one:
+
+```python
+from pyharness.access import Access
+
+async def ask(request):                      # request.describe(), request.target, request.action, request.contained
+    return await my_ui.confirm(request.describe())
+
+tools = workspace_tools(repository, write=True, access=Access(ask=ask))   # one Access per run
+session = Session(model, tools, Policy(ask_for=frozenset()))              # access asks, so the session need not
+```
+
+The default rules allow reading the workspace and sandboxed commands, and ask about writing, reading outside and
+unsandboxed commands. Without `ask`, or without an answer, the request is refused. Pass `Access(rules, ask)` to set your
+own; a rule that returns `DENY` cannot be approved. An unsandboxed command that the user approves can do anything the
+user can.
 
 ## Contributing
 

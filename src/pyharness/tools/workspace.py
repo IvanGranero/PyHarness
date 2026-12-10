@@ -1,10 +1,13 @@
-"""File and shell tools rooted in one directory, for Linux and Windows.
+"""File and command tools rooted in one directory, for Linux and Windows.
 
-``workspace_tools(root)`` returns ``read``, ``grep``, ``find``, ``ls`` and ``shell`` (plus ``write`` and ``edit`` with
-``write=True``); ``workspace_read_tools`` and ``workspace_write_tools`` return the two halves. Nothing registers these
-tools by itself.
+``workspace_tools(root)`` returns ``read`` and ``bash``, plus ``write`` and ``edit`` with ``write=True``: enough for an
+agent to look around, compute and change files. ``workspace_read_tools(root)`` returns ``read`` and ``grep`` for an agent
+that must search without running commands (no sandbox on the system, or output that has to be file content).
+``bash_tool(root)`` is the command tool alone. Nothing registers these tools by itself.
 
-Every path argument is resolved (symlinks and ``..`` included) and refused outside ``root``. ``shell`` runs inside a
+Every path argument is resolved (symlinks and ``..`` included). Without an ``access`` argument a path outside ``root``
+is refused. With one (``pyharness.access.Access``) the host's rules decide every read, write and command, and may ask the
+user; a session that uses it sets ``Policy(ask_for=frozenset())`` so the user is not asked twice. ``bash`` runs inside a
 ``pyharness.sandbox.Sandbox`` when this system offers one: the command can then do no more than the file tools, so its
 effect is ``read`` (``write`` when the sandbox has write roots). Without a sandbox a command can reach anything the
 operating-system user can, and its effects (``exec``, ``write``, ``network``) make a session ask before every call.
@@ -31,6 +34,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from pyharness.access import Access, Request
 from pyharness.harness import Tool
 from pyharness.sandbox import Sandbox
 
@@ -38,12 +42,11 @@ MAX_READ_LINES = 2000
 MAX_LINE_CHARS = 2000
 MAX_RESULT_CHARS = 16000  # leaves room for JSON escaping under the default per-result limit
 MAX_MATCHES = 200
-MAX_ENTRIES = 500
 MAX_EDIT_BYTES = 10 * 1024 * 1024
 READ_CHUNK_BYTES = 1024 * 1024
 GREP_TIME_S = 30
-MAX_SHELL_OUTPUT_BYTES = 16000
-MAX_SHELL_TIMEOUT_S = 600
+MAX_COMMAND_OUTPUT_BYTES = 16000
+MAX_COMMAND_TIMEOUT_S = 600
 SKIPPED_DIRECTORIES = frozenset({
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
 })
@@ -52,37 +55,51 @@ SKIPPED_DIRECTORIES = frozenset({
 class Workspace:
     """Path resolution for one root directory."""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, access: Access | None = None) -> None:
         self.root = Path(root).resolve()
         if not self.root.is_dir():
             raise NotADirectoryError(self.root)
+        self.access = access
 
-    def resolve(self, path: str) -> Path:
+    def locate(self, path: str) -> Path:
+        """``path`` as a resolved absolute path, inside the workspace or not."""
         if "\x00" in path:
             raise ValueError("The path contains a null character")
-        target = (self.root / (path or ".")).resolve()
-        if target != self.root and self.root not in target.parents:
+        return (self.root / (path or ".")).resolve()
+
+    def contains(self, target: Path) -> bool:
+        return target == self.root or self.root in target.parents
+
+    async def authorize(self, path: str, action: str) -> Path:
+        """The resolved target, once this ``read`` or ``write`` is allowed."""
+        target = self.locate(path)
+        if self.access is not None:
+            await self.access.check(Request(action, str(target), self.contains(target)))
+        elif not self.contains(target):
             raise ValueError(f"{path!r} is outside the workspace")
         return target
 
     def relative(self, path: Path) -> str:
-        return path.relative_to(self.root).as_posix()
+        """``path`` relative to the workspace; absolute when it is outside."""
+        return path.relative_to(self.root).as_posix() if self.contains(path) else path.as_posix()
 
-    def files(self, start: Path) -> Iterator[Path]:
-        """Regular files under ``start`` in sorted order. Symlinks that leave the workspace are not followed."""
+    def files(self, start: Path) -> Iterator[tuple[Path, Path]]:
+        """``(path, resolved path)`` of the regular files under ``start`` in sorted order. A symlink that leaves the
+        workspace (or ``start``, for a search outside it) is not followed."""
         if start.is_file():
-            yield start
+            yield start, start
             return
+        base = self.root if self.contains(start) else start
         for directory, names, filenames in os.walk(start, followlinks=False):
             names[:] = sorted(name for name in names if name not in SKIPPED_DIRECTORIES)
             for filename in sorted(filenames):
                 path = Path(directory) / filename
                 try:
-                    inside = self.resolve(str(path))
-                except (ValueError, OSError):
+                    resolved = path.resolve()
+                except OSError:
                     continue
-                if inside.is_file():
-                    yield path
+                if (resolved == base or base in resolved.parents) and resolved.is_file():
+                    yield path, resolved
 
 
 def _decode(raw: bytes) -> tuple[str, str]:
@@ -169,17 +186,27 @@ def _search(workspace: Workspace, expression: re.Pattern[str], start: Path, glob
         resume_line = int(number)
     deadline = time.monotonic() + GREP_TIME_S
     matches: list[str] = []
-    used = skipped = 0
+    used = skipped = refused = 0
     searched = False  # something new was searched, so stopping now still makes progress
 
-    def partial(name: str, done: int) -> dict[str, Any]:
-        return {"matches": matches, "skipped_files": skipped, "truncated": True, "next_after": f"{name}:{done}"}
+    def result(**more: Any) -> dict[str, Any]:
+        counts = {"skipped_files": skipped, **({"refused_files": refused} if refused else {})}
+        return {"matches": matches, **counts, **more}
 
-    for file in workspace.files(start):
+    def partial(name: str, done: int) -> dict[str, Any]:
+        return result(truncated=True, next_after=f"{name}:{done}")
+
+    for file, resolved in workspace.files(start):
         name = workspace.relative(file)
         if resume_file and _walk_key(name) < _walk_key(resume_file):
             continue
         if glob and not (fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(file.name, glob)):
+            continue
+        # Searching a directory reads many files: each one the rules keep from the agent is left out and counted.
+        # ``start`` itself was authorized by the caller.
+        if workspace.access is not None and resolved != start and not workspace.access.permitted(
+                Request("read", str(resolved), workspace.contains(resolved))):
+            refused += 1
             continue
         done = resume_line if name == resume_file else 0
         number = 0
@@ -199,19 +226,19 @@ def _search(workspace: Workspace, expression: re.Pattern[str], start: Path, glob
                 searched = searched or number > done
         except (OSError, ValueError):
             skipped += 1
-    return {"matches": matches, "skipped_files": skipped, "truncated": False}
+    return result(truncated=False)
 
 
-def workspace_read_tools(root: str | Path) -> list[Tool]:
-    workspace = Workspace(root)
+def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> list[Tool]:
+    workspace = Workspace(root, access)
 
-    def read(path: str, offset: int = 1, limit: int = MAX_READ_LINES) -> dict[str, Any]:
+    def read_lines(target: Path, path: str, offset: int, limit: int) -> dict[str, Any]:
         start = max(1, offset)
         last_wanted = start - 1 + max(1, min(limit, MAX_READ_LINES))
         shown: list[str] = []
         used = total = 0
         cut_line = full = False
-        for block in _line_blocks(workspace.resolve(path)):
+        for block in _line_blocks(target):
             for line in block:
                 total += 1
                 if full or not start <= total <= last_wanted:
@@ -227,10 +254,14 @@ def workspace_read_tools(root: str | Path) -> list[Tool]:
         return {"path": path, "content": "\n".join(shown), "first_line": start, "last_line": end,
                 "total_lines": total, "truncated": cut_line or end < total or start > 1}
 
+    async def read(path: str, offset: int = 1, limit: int = MAX_READ_LINES) -> dict[str, Any]:
+        target = await workspace.authorize(path, "read")
+        return await asyncio.to_thread(read_lines, target, path, offset, limit)
+
     async def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = False,
                    after: str = "") -> dict[str, Any]:
         expression = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-        start = workspace.resolve(path)
+        start = await workspace.authorize(path, "read")
         if not start.exists():
             raise FileNotFoundError(path)
         stop = threading.Event()
@@ -238,34 +269,6 @@ def workspace_read_tools(root: str | Path) -> list[Tool]:
             return await asyncio.to_thread(_search, workspace, expression, start, glob, after, stop)
         finally:
             stop.set()  # a cancelled call must not leave the thread searching
-
-    def find(pattern: str, path: str = ".") -> dict[str, Any]:
-        start = workspace.resolve(path)
-        if not start.exists():
-            raise FileNotFoundError(path)
-        found: list[str] = []
-        used = 0
-        for file in workspace.files(start):
-            name = workspace.relative(file)
-            if not (fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(file.name, pattern)):
-                continue
-            if len(found) >= MAX_ENTRIES or used + len(name) > MAX_RESULT_CHARS:
-                return {"files": found, "truncated": True}
-            found.append(name)
-            used += len(name) + 1
-        return {"files": found, "truncated": False}
-
-    def ls(path: str = ".") -> dict[str, Any]:
-        directory = workspace.resolve(path)
-        entries: list[str] = []
-        used = 0
-        for entry in sorted(directory.iterdir(), key=lambda item: item.name):
-            name = entry.name + ("/" if entry.is_dir() else "")
-            if len(entries) >= MAX_ENTRIES or used + len(name) > MAX_RESULT_CHARS:
-                return {"path": path, "entries": entries, "truncated": True}
-            entries.append(name)
-            used += len(name) + 1
-        return {"path": path, "entries": entries, "truncated": False}
 
     return [
         Tool("read", "Read a text file in the workspace as numbered lines.",
@@ -277,10 +280,6 @@ def workspace_read_tools(root: str | Path) -> list[Tool]:
              _schema(["pattern"], pattern=_string("Regular expression"), path=_string("File or directory"),
                      glob=_string("Only files whose name or path matches, such as *.py"),
                      ignore_case={"type": "boolean"}, after=_string("next_after of the previous call")), grep),
-        Tool("find", "List files whose name or relative path matches a glob pattern.",
-             _schema(["pattern"], pattern=_string("Glob such as *.py or src/*"), path=_string("Directory")), find),
-        Tool("ls", "List one directory; directory names end with /.",
-             _schema([], path=_string("Directory relative to the workspace")), ls),
     ]
 
 
@@ -307,20 +306,45 @@ async def _kill_tree(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
-def _shell_tool(workspace: Workspace, prefix: list[str], sandbox: Sandbox) -> Tool:
+def _output(stream, limit: int) -> tuple[str, bool]:
+    """A command's output, at most ``limit`` bytes: the beginning (first matches) and the end (usually the error)."""
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    if size <= limit:
+        return stream.read().decode("utf-8", errors="replace"), False
+    head = stream.read(limit // 2)
+    stream.seek(size - (limit - len(head)))
+    tail = stream.read()
+    omitted = f"\n... [{size - len(head) - len(tail)} bytes omitted] ...\n"
+    return head.decode("utf-8", errors="replace") + omitted + tail.decode("utf-8", errors="replace"), True
+
+
+def bash_tool(root: str | Path, *, sandbox: Sandbox | None = None, shell: list[str] | None = None,
+              access: Access | None = None, max_output_bytes: int = MAX_COMMAND_OUTPUT_BYTES,
+              max_timeout_s: int = MAX_COMMAND_TIMEOUT_S) -> Tool:
+    """Run commands in ``root``. Without a ``sandbox`` argument the one this system offers is detected, with ``root``
+    read-only. ``shell`` overrides the command prefix, for example ``["/bin/zsh", "-c"]``."""
+    workspace = Workspace(root)
+    prefix = list(shell or default_shell())
+    if sandbox is None:
+        sandbox = Sandbox.detect(read_roots=[workspace.root])
     if sandbox.available:
         if not any(root == workspace.root or root in workspace.root.parents
                    for root in (*sandbox.read_roots, *sandbox.write_roots)):
             raise ValueError(f"The sandbox does not include the workspace {workspace.root}")
         effects = frozenset({"write"} if sandbox.write_roots else {"read"})
-        access = "can change files" if sandbox.write_roots else "cannot change files"
-        limits = f" It runs in a sandbox: no network, {access}, only /tmp is private scratch space."
+        changes = "can change files" if sandbox.write_roots else "cannot change files"
+        limits = f" It runs in a sandbox: no network, {changes}, only /tmp is private scratch space."
     else:
         effects = frozenset({"exec", "write", "network"})
         limits = ""
 
-    async def run_shell(command: str, timeout_s: int = 120) -> dict[str, Any]:
-        timeout = max(1, min(timeout_s, MAX_SHELL_TIMEOUT_S))
+    contained = sandbox.available and not sandbox.write_roots
+
+    async def run(command: str, timeout_s: int = 120) -> dict[str, Any]:
+        if access is not None:
+            await access.check(Request("run", command, contained))
+        timeout = max(1, min(timeout_s, max_timeout_s))
         argv = [*prefix, command]
         options: dict[str, Any] = (
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -343,32 +367,29 @@ def _shell_tool(workspace: Workspace, prefix: list[str], sandbox: Sandbox) -> To
             except asyncio.CancelledError:
                 await _kill_tree(process)
                 raise
-            size = output.seek(0, os.SEEK_END)
-            # The end of a long output usually holds the error.
-            output.seek(max(0, size - MAX_SHELL_OUTPUT_BYTES))
-            text = output.read(MAX_SHELL_OUTPUT_BYTES).decode("utf-8", errors="replace")
-        result: dict[str, Any] = {"exit_code": process.returncode, "output": text,
-                                  "truncated": size > MAX_SHELL_OUTPUT_BYTES, "sandboxed": sandbox.available}
+            text, truncated = _output(output, max_output_bytes)
+        result: dict[str, Any] = {"exit_code": process.returncode, "output": text, "truncated": truncated,
+                                  "sandboxed": sandbox.available}
         if timed_out:
             result["error"] = f"The command was stopped after {timeout} seconds"
         return result
 
-    return Tool("shell", f"Run a command with {Path(prefix[0]).name} in the workspace directory.{limits}",
+    return Tool("bash", f"Run a command with {Path(prefix[0]).name} in the workspace directory.{limits}",
                 _schema(["command"], command=_string("Command line"),
-                        timeout_s=_integer(f"Seconds before it is stopped, at most {MAX_SHELL_TIMEOUT_S}")),
-                run_shell, effects=effects)
+                        timeout_s=_integer(f"Seconds before it is stopped, at most {max_timeout_s}")),
+                run, effects=effects)
 
 
 def _file_write_tools(workspace: Workspace) -> list[Tool]:
-    def write(path: str, content: str) -> dict[str, Any]:
-        target = workspace.resolve(path)
+    async def write(path: str, content: str) -> dict[str, Any]:
+        target = await workspace.authorize(path, "write")
         target.parent.mkdir(parents=True, exist_ok=True)
         data = content.encode("utf-8")
         _write_atomically(target, data)
         return {"path": path, "bytes": len(data), "truncated": False}
 
-    def edit(path: str, old: str, new: str, replace_all: bool = False) -> dict[str, Any]:
-        target = workspace.resolve(path)
+    async def edit(path: str, old: str, new: str, replace_all: bool = False) -> dict[str, Any]:
+        target = await workspace.authorize(path, "write")
         if target.stat().st_size > MAX_EDIT_BYTES:
             raise ValueError(f"The file is larger than {MAX_EDIT_BYTES} bytes")
         raw = target.read_bytes()
@@ -398,26 +419,24 @@ def _file_write_tools(workspace: Workspace) -> list[Tool]:
     ]
 
 
-def workspace_write_tools(root: str | Path, *, shell: list[str] | None = None,
-                          sandbox: Sandbox | None = None) -> list[Tool]:
-    """``write``, ``edit`` and ``shell``. ``shell`` overrides the command prefix, for example ``["/bin/zsh", "-c"]``.
-    Without a ``sandbox`` the command runs unprotected and every call needs approval."""
-    workspace = Workspace(root)
-    return [*_file_write_tools(workspace),
-            _shell_tool(workspace, list(shell or default_shell()), sandbox or Sandbox.none())]
+def workspace_write_tools(root: str | Path, *, shell: list[str] | None = None, sandbox: Sandbox | None = None,
+                          access: Access | None = None) -> list[Tool]:
+    """``write``, ``edit`` and ``bash``. Without a ``sandbox`` the command runs unprotected and every call needs
+    approval."""
+    return [*_file_write_tools(Workspace(root, access)),
+            bash_tool(root, sandbox=sandbox or Sandbox.none(), shell=shell, access=access)]
 
 
 def workspace_tools(root: str | Path, *, write: bool = False, sandbox: Sandbox | None = None,
-                    shell: list[str] | None = None) -> list[Tool]:
-    """Every tool an agent needs in one directory: ``read``, ``grep``, ``find``, ``ls`` and ``shell``, plus ``write``
-    and ``edit`` with ``write=True``. Without a ``sandbox`` argument the one this system offers is detected, with
-    ``root`` read-only (writable with ``write=True``)."""
-    workspace = Workspace(root)
+                    shell: list[str] | None = None, access: Access | None = None) -> list[Tool]:
+    """``read`` and ``bash``, plus ``write`` and ``edit`` with ``write=True``. Without a ``sandbox`` argument the one
+    this system offers is detected, with ``root`` read-only (writable with ``write=True``)."""
+    workspace = Workspace(root, access)
     if sandbox is None:
         sandbox = Sandbox.detect(read_roots=[] if write else [workspace.root],
                                  write_roots=[workspace.root] if write else [])
-    tools = workspace_read_tools(workspace.root)
-    tools.append(_shell_tool(workspace, list(shell or default_shell()), sandbox))
+    tools = [tool for tool in workspace_read_tools(workspace.root, access=access) if tool.name == "read"]
+    tools.append(bash_tool(workspace.root, sandbox=sandbox, shell=shell, access=access))
     if write:
         tools.extend(_file_write_tools(workspace))
     return tools

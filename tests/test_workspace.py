@@ -10,7 +10,7 @@ from pyharness import Policy, Session
 from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
 from pyharness.sandbox import Sandbox
 from pyharness.tools import workspace
-from pyharness.tools.workspace import workspace_read_tools, workspace_tools, workspace_write_tools
+from pyharness.tools.workspace import bash_tool, workspace_read_tools, workspace_tools, workspace_write_tools
 
 
 def handlers(tools):
@@ -69,14 +69,14 @@ class SearchTests(Directories):
         result = await tools["grep"]("needle|int size")
         self.assertEqual(result["matches"], ["big.arxml:6000001:needle", "latin.c:2:int size;"])
         self.assertEqual(result["skipped_files"], 1)
-        self.assertEqual(tools["read"]("latin.c")["content"], "1\t/* Größe */\n2\tint size;")
-        tail = tools["read"]("big.arxml", offset=6_000_001)
+        self.assertEqual((await tools["read"]("latin.c"))["content"], "1\t/* Größe */\n2\tint size;")
+        tail = await tools["read"]("big.arxml", offset=6_000_001)
         self.assertEqual((tail["content"], tail["total_lines"]), ("6000001\tneedle", 6_000_001))
 
-    def test_edit_keeps_latin1_bytes(self):
+    async def test_edit_keeps_latin1_bytes(self):
         path = self.root / "latin.c"
         path.write_bytes(b"/* Gr\xf6\xdfe */\r\nint size;\r\n")
-        handlers(workspace_write_tools(self.root))["edit"]("latin.c", "int size;", "long size;")
+        await handlers(workspace_write_tools(self.root))["edit"]("latin.c", "int size;", "long size;")
         self.assertEqual(path.read_bytes(), b"/* Gr\xf6\xdfe */\r\nlong size;\r\n")
 
 
@@ -84,7 +84,7 @@ class EffectTests(Directories):
     def test_write_tools_build_and_need_approval(self):
         tools = {tool.name: tool for tool in workspace_write_tools(self.root)}
         self.assertEqual(tools["write"].effects, {"write"})
-        self.assertEqual(tools["shell"].effects, {"exec", "write", "network"})
+        self.assertEqual(tools["bash"].effects, {"exec", "write", "network"})
         with self.assertRaises(ValueError):
             Session(ScriptedModel(["x"]), tools.values())
 
@@ -93,8 +93,8 @@ class EffectTests(Directories):
             sandbox = Sandbox.detect(read_roots=[self.root])
         self.assertFalse(sandbox.available)
         self.assertIn("not installed", sandbox.reason)
-        shell = {tool.name: tool for tool in workspace_tools(self.root, sandbox=sandbox)}["shell"]
-        self.assertIn("exec", shell.effects)
+        bash = {tool.name: tool for tool in workspace_tools(self.root, sandbox=sandbox)}["bash"]
+        self.assertIn("exec", bash.effects)
 
     def test_a_root_that_exposes_the_home_directory_is_refused(self):
         for root in (Path.home(), Path("/")):
@@ -110,12 +110,12 @@ class SandboxTests(Directories):
         (self.outside / "victim").write_text("victim\n")
 
     async def run_command(self, command, **options):
-        shell = handlers(workspace_tools(self.root, **options))["shell"]
+        shell = handlers(workspace_tools(self.root, **options))["bash"]
         return await shell(command)
 
     async def test_search_and_pipes_work_without_approval(self):
         tools = workspace_tools(self.root)
-        model = ScriptedModel([ScriptedReply(calls=[ScriptedCall("1", "shell", {"command": "grep -rn keep . | wc -l"})]),
+        model = ScriptedModel([ScriptedReply(calls=[ScriptedCall("1", "bash", {"command": "grep -rn keep . | wc -l"})]),
                                "done"])
         result = await Session(model, tools, Policy()).run("go")
         output = json.loads(result.tool_calls[0]["output"])
@@ -148,7 +148,7 @@ open("/tmp/scratch", "w").write("x"); print("tmp")
         self.assertEqual((self.outside / "victim").read_text(), "victim\n")
 
     async def test_timeout_and_cancel_stop_the_command(self):
-        shell = handlers(workspace_tools(self.root, write=True))["shell"]
+        shell = handlers(workspace_tools(self.root, write=True))["bash"]
         timed = await shell("sleep 30", timeout_s=1)
         self.assertIn("stopped", timed["error"])
         task = asyncio.create_task(shell("sleep 2; echo late > late"))
@@ -158,6 +158,20 @@ open("/tmp/scratch", "w").write("x"); print("tmp")
             await task
         await asyncio.sleep(2.5)
         self.assertFalse((self.root / "late").exists())
+
+    async def test_long_output_keeps_the_beginning_and_the_end(self):
+        result = await bash_tool(self.root, max_output_bytes=200).handler("echo FIRST; seq 1 10000; echo LAST")
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["output"].startswith("FIRST\n"), result)
+        self.assertTrue(result["output"].endswith("LAST\n"), result)
+        self.assertIn("bytes omitted", result["output"])
+        self.assertLess(len(result["output"]), 260)
+
+    async def test_the_minimal_tool_set_and_python(self):
+        self.assertEqual([tool.name for tool in workspace_tools(self.root)], ["read", "bash"])
+        self.assertEqual([tool.name for tool in workspace_tools(self.root, write=True)], ["read", "bash", "write", "edit"])
+        result = await self.run_command("python3 -c 'print(sum(range(10)))'")
+        self.assertEqual(result["output"].strip(), "45", result)
 
     async def test_output_cannot_fill_the_disk(self):
         with mock.patch("pyharness.sandbox.MAX_FILE_BYTES", 100_000):
