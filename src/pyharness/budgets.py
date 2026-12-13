@@ -38,8 +38,9 @@ _METRICS = ("usd", "tokens")
 class LLMBudgets(BaseModel):
     """LLM spend limits; ``None`` disables a limit.
 
-    Run limits apply to one workflow run (resumes keep accumulating on the same run);
-    monthly limits apply to the UTC calendar month. Soft limits warn, hard limits pause.
+    Run limits apply to one workflow run (resumes keep accumulating on the same run, whatever the day);
+    daily limits apply to the local calendar day; project limits apply to everything the project has spent.
+    Soft limits warn, hard limits pause.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -47,14 +48,18 @@ class LLMBudgets(BaseModel):
     run_hard_usd: float | None = Field(default=None, gt=0)
     run_soft_tokens: int | None = Field(default=None, gt=0)
     run_hard_tokens: int | None = Field(default=None, gt=0)
-    monthly_soft_usd: float | None = Field(default=None, gt=0)
-    monthly_hard_usd: float | None = Field(default=None, gt=0)
-    monthly_soft_tokens: int | None = Field(default=None, gt=0)
-    monthly_hard_tokens: int | None = Field(default=None, gt=0)
+    daily_soft_usd: float | None = Field(default=None, gt=0)
+    daily_hard_usd: float | None = Field(default=None, gt=0)
+    daily_soft_tokens: int | None = Field(default=None, gt=0)
+    daily_hard_tokens: int | None = Field(default=None, gt=0)
+    project_soft_usd: float | None = Field(default=None, gt=0)
+    project_hard_usd: float | None = Field(default=None, gt=0)
+    project_soft_tokens: int | None = Field(default=None, gt=0)
+    project_hard_tokens: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def soft_limits_must_not_exceed_hard_limits(self) -> "LLMBudgets":
-        for window in ("run", "monthly"):
+        for window in WINDOWS:
             for metric in ("usd", "tokens"):
                 soft = getattr(self, f"{window}_soft_{metric}")
                 hard = getattr(self, f"{window}_hard_{metric}")
@@ -129,14 +134,14 @@ class UsageTotals:
 @dataclass(frozen=True)
 class BudgetBreach:
     level: str  # "soft" | "hard"
-    window: str  # "run" | "monthly"
+    window: str  # "run" | "daily" | "project"
     metric: str  # "usd" | "tokens"
     limit: float
     used: float
 
     @property
     def message(self) -> str:
-        window = "this run" if self.window == "run" else "this month"
+        window = _WINDOW_NAMES.get(self.window, self.window)
         if self.metric == "usd":
             amount = f"${self.used:,.4f} of ${self.limit:,.4f}"
         else:
@@ -215,8 +220,8 @@ class UsageReport:
     project_runs: int
     first_date: str | None
     last_date: str | None
-    month: str
-    month_totals: UsageTotals
+    day: str
+    day_totals: UsageTotals
     budgets: LLMBudgets
     breaches: tuple[BudgetBreach, ...] = field(default_factory=tuple)
 
@@ -231,8 +236,13 @@ class _PendingRow:
     last_at: str
 
 
-def _month_of(day: str) -> str:
-    return day[:7]
+WINDOWS = ("run", "daily", "project")
+_WINDOW_NAMES = {"run": "this run", "daily": "today", "project": "this project"}
+
+
+def _day_of(at: datetime) -> str:
+    """The local calendar day of ``at``: a day's limit resets at the user's midnight."""
+    return at.astimezone().date().isoformat()
 
 
 def _sum_rows(rows: Iterable[Mapping[str, Any]]) -> UsageTotals:
@@ -274,8 +284,9 @@ class UsageLedger:
         self._pending: dict[_Key, _PendingRow] = {}
         self._pending_records = 0
         self._run_totals: dict[str, UsageTotals] = {}
-        self._month = self._clock().date().isoformat()[:7]
-        self._month_totals = _sum_rows(store.load_llm_usage(from_date=f"{self._month}-01"))
+        self._day = _day_of(self._clock())
+        self._day_totals = _sum_rows(store.load_llm_usage(from_date=self._day))
+        self._project_totals = _sum_rows(store.load_llm_usage())
         self._notified: set[tuple[Any, ...]] = set()
         self._closed = False
         self._wake = threading.Event()
@@ -305,7 +316,7 @@ class UsageLedger:
         if run_key != ADHOC_RUN_KEY:
             self._ensure_run_loaded(run_key)
         at = record.at.astimezone(timezone.utc)
-        day = at.date().isoformat()
+        day = _day_of(at)
         stamp = at.isoformat()
         key: _Key = (
             run_key,
@@ -327,9 +338,10 @@ class UsageLedger:
             self._pending_records += 1
             if run_key in self._run_totals:
                 self._run_totals[run_key] = self._run_totals[run_key] + delta
-            self._roll_month_locked(_month_of(day))
-            if _month_of(day) == self._month:
-                self._month_totals = self._month_totals + delta
+            self._roll_day_locked(day)
+            if day == self._day:
+                self._day_totals = self._day_totals + delta
+            self._project_totals = self._project_totals + delta
             flush_now = self._pending_records >= self._flush_batch or self._closed
         if flush_now:
             if self._closed:
@@ -349,10 +361,10 @@ class UsageLedger:
         with self._lock:
             self._run_totals.setdefault(run_key, stored)
 
-    def _roll_month_locked(self, month: str) -> None:
-        if month > self._month:
-            self._month = month
-            self._month_totals = UsageTotals()
+    def _roll_day_locked(self, day: str) -> None:
+        if day > self._day:
+            self._day = day
+            self._day_totals = UsageTotals()
 
     # ---- persistence ---------------------------------------------------------
 
@@ -448,9 +460,9 @@ class UsageLedger:
 
     def breaches(self, run_key: str | None = None) -> list[BudgetBreach]:
         with self._lock:
-            self._roll_month_locked(self._clock().date().isoformat()[:7])
+            self._roll_day_locked(_day_of(self._clock()))
             budgets = self._budgets
-            windows: list[tuple[str, UsageTotals]] = [("monthly", self._month_totals)]
+            windows: list[tuple[str, UsageTotals]] = [("daily", self._day_totals), ("project", self._project_totals)]
             if run_key and run_key != ADHOC_RUN_KEY and run_key in self._run_totals:
                 windows.insert(0, ("run", self._run_totals[run_key]))
         found = []
@@ -470,7 +482,7 @@ class UsageLedger:
         for breach in breaches:
             if breach.level != "soft":
                 continue
-            scope_key = run_key if breach.window == "run" else self._month
+            scope_key = run_key if breach.window == "run" else self._day if breach.window == "daily" else breach.window
             dedupe = (scope_key, breach.window, breach.metric, breach.limit)
             with self._lock:
                 if dedupe in self._notified:
@@ -513,9 +525,9 @@ class UsageLedger:
             with self._lock:
                 rows.extend(self._rows(self._pending))
                 budgets = self._budgets
-        month = self._clock().date().isoformat()[:7]
+        day = _day_of(self._clock())
         run_rows = [row for row in rows if run_key and row["run_key"] == run_key]
-        month_rows = [row for row in rows if _month_of(str(row["usage_date"])) == month]
+        day_rows = [row for row in rows if str(row["usage_date"]) == day]
         dates = sorted(str(row["usage_date"]) for row in rows)
         return UsageReport(
             session=session,
@@ -531,8 +543,8 @@ class UsageLedger:
             project_runs=len({row["run_key"] for row in rows} - {ADHOC_RUN_KEY}),
             first_date=dates[0] if dates else None,
             last_date=dates[-1] if dates else None,
-            month=month,
-            month_totals=_sum_rows(month_rows),
+            day=day,
+            day_totals=_sum_rows(day_rows),
             budgets=budgets,
             breaches=tuple(self.breaches(run_key)),
         )
