@@ -6,10 +6,10 @@ import unittest
 
 import httpx
 
-from pyharness import Policy, Session, Tool
+from pyharness import Session, Tool
 from pyharness.prompts import PromptCatalog
 from pyharness.providers.client import LLMClient
-from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
 from pyharness.router import TieredLLMService
 from pyharness.service import LLMService
 from pyharness.usage import TokenPricing, TokenTracker

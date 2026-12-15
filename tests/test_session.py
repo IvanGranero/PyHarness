@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 
 from pyharness import Policy, Session, Tool
-from pyharness.providers.scripted import ScriptedCall, ScriptedReply
-from pyharness.providers.scripted import ScriptedModel
+from pyharness.testing import ScriptedCall, ScriptedReply
+from pyharness.testing import ScriptedModel
 
 
 def call(name="inspect", arguments=None, call_id="call-1"):

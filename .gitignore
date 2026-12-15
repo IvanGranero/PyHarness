@@ -4,3 +4,15 @@ __pycache__/
 build/
 dist/
 .venv/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.env
+.env.*
+/models.json
+examples/models.json
+.vscode/
+.idea/
+audit/

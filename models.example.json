@@ -1,0 +1,50 @@
+{
+    "BMF Azure OpenAI": {
+        "base_url": "https://YOUR-BMF-HOST/api/",
+        "deployment_endpoint": "openai/deployments/",
+        "api_style": "chat_completions",
+        "api_version": "2025-04-01-preview",
+        "gpt-5-nano": {
+            "deployment_name": "gpt-5-nano-2025-08-07",
+            "model_name": "gpt-5-nano-2025-08-07",
+            "input": 0.05,
+            "output": 0.40,
+            "cached": 0.005
+        },
+        "gpt-6-luna": {
+            "deployment_name": "gpt-6-luna-2026-09-22",
+            "model_name": "gpt-6-luna-2026-09-22",
+            "capabilities": {"tools": {"with_reasoning": false}},
+            "input": 0.10,
+            "output": 0.50,
+            "cached": 0.01
+        }
+    },
+    "BMF vLLM": {
+        "base_url": "https://YOUR-BMF-HOST/api/",
+        "deployment_endpoint": "providers/YOUR-TENANT/msp",
+        "api_style": "chat_completions",
+        "deepseek-v4-flash": {
+            "deployment_name": "deepseek-v4-flash/v1",
+            "model_name": "DeepSeek-V4-Flash-0731",
+            "capabilities": {"structured_output": {"json_object": false}},
+            "input": 0.068,
+            "output": 0.153,
+            "cached": 0.014
+        }
+    },
+    "BMF Anthropic Vertex": {
+        "base_url": "https://YOUR-BMF-HOST/api/google/v1",
+        "api_style": "anthropic_vertex",
+        "sticky_session_instance": "01",
+        "vertex_project_id": "_",
+        "vertex_region": "_",
+        "claude-sonnet-5": {
+            "model_name": "claude-sonnet-5",
+            "capabilities": {"reasoning": {"levels": ["none", "low", "medium", "high"]}},
+            "input": 2.00,
+            "output": 10.00,
+            "cached": 0.20
+        }
+    }
+}

@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 
 
+__all__ = ["ALLOW", "ASK", "DENY", "Access", "AccessDenied", "Request", "default_rules"]
+
+
 @dataclass(frozen=True)
 class Request:
     """``action`` is ``read``, ``write`` or ``run``. ``target`` is a resolved absolute path, or the command line.
@@ -58,6 +61,8 @@ class AccessDenied(PermissionError):
 
 
 class Access:
+    """The host's rules and ``ask`` callback for workspace tools; give each run its own, since answers are remembered."""
+
     def __init__(self, rules: Rules = default_rules, ask: Ask | None = None, *, timeout_s: float = 300.0) -> None:
         self._rules, self._ask, self.timeout_s = rules, ask, timeout_s
         self._answers: dict[tuple[str, str], bool] = {}

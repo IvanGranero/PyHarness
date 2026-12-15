@@ -3,7 +3,7 @@
 A host supplies a ``Model`` (``LLMClient`` for a real provider, ``ScriptedModel`` for tests; both run the one tool loop
 of ``pyharness.tool_loop``), the ``Tool`` objects it authorizes and an immutable ``Policy``. The session owns the rest: a private
 ``ToolRegistry`` (allow-list, argument guards, per-turn cache, output caps with a ``truncated`` marker), approval of
-mutating tools, events, an optional transcript, optional compaction and optional ``LoopHooks``. It reads no configuration
+tools whose effects need it, events, an optional transcript, optional compaction and optional ``LoopHooks``. It reads no configuration
 file, starts no event loop and owns no model connection: the caller's loop and model are borrowed.
 
 ``run(prompt)`` is one isolated conversation. ``send(message)`` continues the session's own conversation. Both return an
@@ -34,6 +34,9 @@ from pyharness.tool_loop import LoopHooks, Steering, SteeringMessage
 from pyharness.tool_registry import ToolRegistry
 from pyharness.transcript import Transcript
 from pyharness.usage import TokenPricing, TokenTracker
+
+
+__all__ = ["Approver", "Model", "RunResult", "Session", "Tool"]
 
 
 @dataclass(frozen=True)

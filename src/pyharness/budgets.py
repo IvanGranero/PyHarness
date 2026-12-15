@@ -196,7 +196,7 @@ class BudgetExceededError(RuntimeError):
     caller has no way to pause (REPL and other ad-hoc requests)."""
 
     def __init__(self, breach: BudgetBreach) -> None:
-        super().__init__(f"{breach.message}. Raise the budget in Settings to continue.")
+        super().__init__(f"{breach.message}. Raise the window's limit to continue.")
         self.breach = breach
 
 
@@ -222,6 +222,7 @@ _current_scope: ContextVar[UsageScope | None] = ContextVar("llm_usage_scope", de
 
 
 def current_usage_scope() -> UsageScope:
+    """The usage scope of the running task, or the ad-hoc scope outside any ``usage_scope``."""
     return _current_scope.get() or _ADHOC_SCOPE
 
 

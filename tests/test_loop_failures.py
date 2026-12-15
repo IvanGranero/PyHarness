@@ -5,8 +5,8 @@ import json
 import unittest
 
 from pyharness import Policy, Session, Tool
-from pyharness.providers.scripted import ScriptedCall, ScriptedReply
-from pyharness.providers.scripted import ScriptedModel
+from pyharness.testing import ScriptedCall, ScriptedReply
+from pyharness.testing import ScriptedModel
 from pyharness.tool_loop import OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_NOTICE
 
 

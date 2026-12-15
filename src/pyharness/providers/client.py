@@ -35,6 +35,8 @@ from pyharness.tool_history import HistoryRecord, normalize_history
 
 logger = logging.getLogger(__name__)
 
+__all__ = ["LLMClient", "ProviderConnectionError", "ProviderHTTPError", "ProviderTimeoutError", "RequestOptions"]
+
 UsageCallback = Callable[[Mapping[str, Any], float], None | Awaitable[None]]
 
 REASONING_DISABLED_WITH_TOOLS = "reasoning_disabled_with_tools"
@@ -64,25 +66,6 @@ def pool_rebuilds_remaining(max_rebuilds: int, already_rebuilt: bool) -> bool:
     if already_rebuilt:
         return False
     return max_rebuilds > 0
-
-
-# A well-formed block: the tool name straight after the opener, then argument pairs. Real GLM output seen in runs wraps such a
-# block in junk -- dangling ``<tool_call>`` openers each followed by a stray token, a prose line ("I need to fix my tool call
-# format."), a trailing ``</invoke>`` -- so the scan below takes every well-formed block wherever it sits and validates it.
-# Text around the blocks beyond this size means the model wrote an answer, not a call: nothing is recovered.
-# ``<tool_call>name(key='value', ...)``: a Python-style call, possibly without a closing tag.
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _jsonable(value: Any) -> Any:
@@ -153,10 +136,6 @@ def _is_stale_connection_error(exc: BaseException) -> bool:
 
 _VERTEX_ANTHROPIC_VERSION = "vertex-2023-10-16"
 _ANTHROPIC_HEADER_VERSION = "2023-06-01"
-
-
-
-
 
 
 class _Pool:
@@ -311,22 +290,6 @@ class _ProviderClient:
 
 
 ProviderClient = _ProviderClient
-
-
-# ---- Tool-loop adapters ----------------------------------------------------
-# The control flow of an evidence round is in pyharness/tool_loop.py; these classes only know one wire format.
-# ``round_timeout`` applies to a request sent at round effort (``ready``): such a request is short, so a reply that takes
-# much longer is a stalled request, and a timeout is retried. Every other request keeps the client's timeout.
-
-
-
-
-
-
-
-
-
-
 
 
 class LLMClient:
@@ -581,18 +544,6 @@ class LLMClient:
             kwargs["temperature"] = temperature
 
         return kwargs
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     async def _await_request_gates(self) -> None:

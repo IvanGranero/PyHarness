@@ -20,6 +20,9 @@ from pyharness.tool_history import HistoryRecord, normalize_history
 from pyharness.tool_loop import LoopHooks, Reply, ToolCall, budget_notice, run_single_call, run_tool_loop
 
 
+__all__ = ["ScriptedCall", "ScriptedModel", "ScriptedReply"]
+
+
 @dataclass(frozen=True)
 class ScriptedCall:
     id: str

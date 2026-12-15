@@ -1,11 +1,15 @@
-"""Validated model catalog: a host supplies the JSON file and the names of its tiers."""
+"""Validated model catalog: a JSON file that lists providers and their models, with prices.
+
+``load_catalog(path)`` returns ``{"Provider/model": CatalogModel}``. The library never searches for the file: the host
+passes its path. API keys are not part of the catalog; the host passes them to ``LLMClient``.
+"""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Mapping, Sequence
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -32,7 +36,7 @@ class _ProviderSettings(BaseModel):
     deployment_endpoint: str = ""
     api_style: Literal["chat_completions", "responses", "anthropic_vertex", "messages"]
     api_version: str = ""
-    # Bosch Model Farm sticky session routing for Anthropic models: pinning requests to one backend
+    # Bosch Model Farm (BMF) sticky session routing for Anthropic models: pinning requests to one backend
     # instance makes prompt caching effective. Allowed only for the Anthropic styles.
     sticky_session_instance: Literal["", "01", "02"] = ""
     # GCP project and region of the Anthropic Vertex transport. Required for, and only allowed on,
@@ -53,6 +57,8 @@ class _ProviderSettings(BaseModel):
 
 
 PROVIDER_SETTING_KEYS = frozenset(_ProviderSettings.model_fields)
+
+__all__ = ["CatalogModel", "PROVIDER_SETTING_KEYS", "load_catalog"]
 
 
 @dataclass(frozen=True)
@@ -85,8 +91,9 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def load_catalog(path: Path) -> dict[str, CatalogModel]:
-    """Load all entries or fail; never return a partially valid catalog."""
+def load_catalog(path: str | Path) -> dict[str, CatalogModel]:
+    """Load all entries or fail with ``ValueError``; never return a partially valid catalog."""
+    path = Path(path)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except (OSError, ValueError) as exc:
@@ -112,6 +119,11 @@ def load_catalog(path: Path) -> dict[str, CatalogModel]:
             for model_id, entry in group.items():
                 if model_id in PROVIDER_SETTING_KEYS:
                     continue
+                if not isinstance(entry, dict):
+                    raise ValueError(
+                        f"Unknown setting {model_id!r} in provider {provider!r}; a model entry must be an object. "
+                        "API keys are not read from the catalog: pass them to LLMClient"
+                    )
                 model = _ModelEntry.model_validate(entry)
                 if model.deployment_name:
                     _validate_path(model.deployment_name)
@@ -143,6 +155,8 @@ def load_catalog(path: Path) -> dict[str, CatalogModel]:
                 for error in exc.errors(include_input=False)
             )
             raise ValueError(f"Invalid catalog provider {provider}: {details}") from exc
+        except ValueError as exc:
+            raise ValueError(f"Invalid catalog provider {provider}: {exc}") from exc
     if not result:
         raise ValueError("Model catalog contains no models")
     return result
@@ -165,43 +179,3 @@ def _validate_path(path: str) -> None:
             or any(char in path for char in "\\?#%:")
             or any(part in {"", ".", ".."} for part in path.split("/"))):
         raise ValueError("Catalog deployment paths must be relative paths without traversal, query or fragment")
-
-
-def resolve_models(
-    selections: Mapping[str, str], catalog: Mapping[str, CatalogModel], tiers: Sequence[str],
-) -> dict[str, CatalogModel]:
-    if set(selections) != set(tiers):
-        raise ValueError(
-            "Select a catalog model for each service tier: " + ", ".join(tier.title() for tier in tiers)
-        )
-    models = {}
-    for tier in tiers:
-        reference = selections[tier]
-        if not isinstance(reference, str) or reference not in catalog:
-            raise ValueError(f"{tier.title()} model is missing from the catalog; choose a model in Settings")
-        models[tier] = catalog[reference]
-    return models
-
-
-def legacy_model_selections(
-    values: Mapping[str, str], catalog: Mapping[str, CatalogModel], tiers: Sequence[str],
-) -> dict[str, str]:
-    """Suggest only unambiguous legacy matches; migration is committed on Save."""
-    values = {key.upper(): value for key, value in values.items()}
-    selections = {}
-    for tier in tiers:
-        prefix = tier.upper()
-        model_id = values.get(f"{prefix}_MODEL_ID", "").strip()
-        base_url = values.get(f"{prefix}_BASE_URL", "").strip().rstrip("/")
-        deployment = values.get(f"{prefix}_DEPLOYMENT", "").strip().strip("/")
-        endpoint = f"{base_url}/{deployment}" if deployment else base_url
-        matches = [
-            model.reference for model in catalog.values()
-            if model_id in {model.model_id, model.model_name, model.model_name.split("/", 1)[-1]}
-            and endpoint == model.endpoint
-            and values.get(f"{prefix}_API_STYLE", model.api_style) == model.api_style
-            and values.get(f"{prefix}_API_VERSION", model.api_version) == model.api_version
-        ]
-        if len(matches) == 1:
-            selections[tier] = matches[0]
-    return selections

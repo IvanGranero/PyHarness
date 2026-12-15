@@ -17,6 +17,9 @@ EFFECTS = frozenset({"read", "write", "exec", "network", "destructive"})
 APPROVAL_EFFECTS = frozenset({"write", "exec", "network", "destructive"})
 
 
+__all__ = ["APPROVAL_EFFECTS", "EFFECTS", "Policy"]
+
+
 @dataclass(frozen=True)
 class Policy:
     """Character limits count result text as delivered, including JSON escaping and truncation markers.

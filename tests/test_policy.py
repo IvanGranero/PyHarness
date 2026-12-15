@@ -2,7 +2,7 @@ import json
 import unittest
 
 from pyharness import Policy, Session, Tool
-from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
 from pyharness.usage import TokenPricing
 
 

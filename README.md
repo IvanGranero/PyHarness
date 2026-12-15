@@ -1,225 +1,256 @@
 # PyHarness
 
-PyHarness is an alpha Python library for embedding tool-using agents in an application. The host supplies the model, tools, approval policy and event loop. It does not need a database or a GUI.
+PyHarness lets you put a tool-using LLM agent inside your own Python application. You give it a model, the tools the
+agent may use and the limits it must respect. It runs the conversation on your event loop, asks you before anything
+risky, and reports every step as an event. No server, database or GUI is needed.
 
-## Install and try
+## Install
 
-From a checkout, Python 3.10 or later:
+Python 3.10 or later.
 
 ```sh
-python -m pip install .
-python examples/scripted_agent.py
+pip install .                              # from a checkout
+pip install pyharness-0.1.0-py3-none-any.whl   # or from a built wheel
 ```
 
-The example runs offline and needs no credentials. It demonstrates a caller-supplied tool and a scripted model.
-For a real model, pass an `LLMClient` (Chat Completions, Responses or Anthropic Messages; the host supplies credentials and
-configuration and closes it with `await client.aclose()`). Replies are not streamed. A `Session` and a named prompt task
-(`pyharness.service`) run on the same client and the same tool loop, so retries, prompt caching, usage and audit logs apply to both.
+The only dependencies are `httpx` and `pydantic`.
 
-## Embedding
+## Quickstart
 
-- Construct `Session(model, tools, ...)` on the host's terms. Create `run()` or `send()` on a running event loop:
-  the returned `AgentRun` is awaitable, an async event iterator and an async context manager. Exiting that context
-  cancels unfinished work and waits for cleanup.
-- `run()` starts an isolated conversation; `send()` continues session history, with one turn at a time. Optional
-  JSONL transcripts reload history; treat transcript files as sensitive application data.
-- `Tool` supplies a name, description, JSON-schema parameters, a handler and its `effects` (`read` by default; `write`,
-  `exec`, `network`, `destructive`). `Policy` is the one guardrail input of a session:
-  - `max_tool_calls`, `tool_output_chars`, `conversation_tool_chars` bound tool use; every cap carries a `truncated` marker.
-  - `deadline_s`, `max_total_tokens` and `max_usd` (the last needs the session's `pricing`) bound a turn. They are checked
-    before every request and every tool call: when one is reached, no further tool call runs and the model is asked for its
-    final answer from the results so far (a `deadline_finalize` or `budget_finalize` degradation is recorded). The request
-    that crosses a budget completes; a request already in flight runs to its own timeout, and a failed request is not retried
-    after the deadline (`DeadlineExceeded`).
-  - `context_window` (tokens) with `context_fraction` (default 0.85) stops tool use before the model's window overflows:
-    once a request's measured input reaches that share, the model is asked for its final answer (`context_finalize`).
-  - `ask_for` names the effects whose tools need the `approve` callback before every call (default: all but `read`, never
-    approved by default); `deny` names effects whose tools cannot be registered.
-- `Compaction(max_tokens, keep_turns)` (or `Compaction.for_window(context_window, 0.7)`) shrinks a long `send()` history before
-  a turn, using the larger of a character estimate and the last request's measured tokens. Tier 1 replaces old tool outputs
-  with a marked digest; if that is not enough a structured summary is requested from the model; if that fails the digest
-  stands. The system prompt, the tools and the last `keep_turns` turns are never compacted. Compaction runs between turns,
-  not inside a turn's tool loop. `Compaction(summarizer=..., prompt=...)` lets the host write the summary with a model of its own.
-- `Session(..., unavailable=callback)` offers only what applies right now: `callback()` returns `{tool name: reason}` for
-  the tools that cannot be used. It is asked once when a turn starts and once per `call_tool`. The model is offered the
-  other tools in their registered order; a call to a named tool is refused with the reason (a `tool_unavailable` event,
-  then the usual refused tool result), before any approval is asked. Naming an unregistered tool, or an exception from
-  the callback, fails the turn or call. Providers key their prompt cache on the tool list, so keep tools that are always
-  offered first.
-- `session.call_tool(name, arguments, prompt=...)` runs one tool without a model through the session's guards, approval, caps and events;
-  `session.add_exchange(user, assistant)` records an answer the host produced itself.
-- `llm_service.task_model("task", variables=...)` (also on `TieredLLMService`) is a catalog task as a `Model`: a `Session` on it uses
-  the task's system prompt, settings, tier, usage accounting and audit record, because each request is one `execute_task`.
-- A model is anything with the `Model.generate_chat` method: `LLMClient` for a real provider, `ScriptedModel` for tests (it runs the same tool loop, so limits, deadlines and answer validation behave as in production). Usage is emitted as an event.
-- `pyharness.router`, `service`, `contracts`, `structured` and `tool_registry` also support existing integrations;
-  configuration, prompts, keys, tier names and resource lifetimes belong to the host.
+1. Copy `models.example.json` to `models.json` and replace `YOUR-BMF-HOST` with your endpoint.
+2. `export PYHARNESS_API_KEY="..."`
+3. Run this:
 
-The documented top-level exports and integration modules are alpha APIs: preserve compatibility when possible, but
-they are not yet covered by a stable-version guarantee. Modules or underscored names not documented here are internal.
+```python
+import asyncio, os
+from pyharness import LLMClient, Session, Tool, load_catalog
 
-## Steering a running turn
+async def main():
+    m = load_catalog("models.json")["BMF Azure OpenAI/gpt-5-nano"]
+    client = LLMClient(api_key=os.environ["PYHARNESS_API_KEY"], model_name=m.model_name, deployment=m.deployment,
+                       base_url=m.base_url, api_version=m.api_version, api_style=m.api_style,
+                       capabilities=m.capabilities, sticky_session_instance=m.sticky_session_instance,
+                       vertex_project_id=m.vertex_project_id, vertex_region=m.vertex_region)
+    count_words = Tool("count_words", "Count the words in a text.",
+                       {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+                       handler=lambda text: {"words": len(text.split())})
+    try:
+        result = await Session(client, [count_words], pricing=m.pricing).run("How many words are in 'a small example'?")
+        print(result.text)
+    finally:
+        await client.aclose()
 
-Send a message to a turn while it runs, to correct it, redirect it or give it more information:
+asyncio.run(main())
+```
+
+[examples/](examples/README.md) has the same setup in a reusable helper and one runnable file per concept below.
+
+## Configuring models (`models.json`)
+
+`models.json` lists providers, each with its settings and its models. Prices are USD per million tokens; they are used
+for `Policy.max_usd` and for usage reports. See [models.example.json](models.example.json).
+
+| Provider setting | Meaning |
+| --- | --- |
+| `base_url` | Root URL of the endpoint (required). |
+| `api_style` | `chat_completions`, `responses`, `messages` or `anthropic_vertex` (required). |
+| `deployment_endpoint`, `api_version` | Azure-style deployment path (each model then needs a `deployment_name`) and `api-version` query. |
+| `sticky_session_instance` | Bosch Model Farm, Anthropic styles only: `"01"` or `"02"` pins requests to one backend so prompt caching works. |
+| `vertex_project_id`, `vertex_region` | Required for, and only allowed with, `anthropic_vertex`. |
+
+Each model has `model_name`, `input`, `output` and `cached` prices, and optional `capabilities` (reasoning levels, timeouts,
+structured-output support).
+
+- **PyHarness does not look for this file.** Your code passes its path to `load_catalog(path)`. The examples read
+  `$PYHARNESS_MODELS` and fall back to `./models.json`.
+- **API keys do not go in the file** (unknown settings are rejected). Pass the key to `LLMClient`; several keys separated
+  by commas are used in turn.
+- A missing or invalid file raises `ValueError` that names the file, the provider and the problem.
+- The `messages` style sends `Authorization: Bearer`, as Bosch Model Farm and LiteLLM expect; it is not meant for
+  `api.anthropic.com` directly.
+- Keep your `models.json` out of version control (this repository's `.gitignore` already does).
+
+## Concepts
+
+### Tools ([examples/02_custom_tool.py](examples/02_custom_tool.py))
+
+A `Tool` is a name, a description, a JSON schema for its arguments and a handler (sync or async). The return value goes to
+the model as JSON. An exception does not end the run: the model is told the tool failed and can try something else.
+`effects` says what a tool does outside the conversation: `read` (the default), `write`, `exec`, `network`, `destructive`.
+
+### Limits and budgets ([examples/03_budgets_and_limits.py](examples/03_budgets_and_limits.py))
+
+```python
+from pyharness import Policy
+
+policy = Policy(max_tool_calls=8, deadline_s=60, max_total_tokens=50_000, max_usd=0.10)
+session = Session(client, tools, policy, pricing=m.pricing)   # max_usd needs the pricing
+```
+
+Limits are checked before every request and every tool call. When one is reached, no further tool runs and the model is
+asked for its final answer from what it has. `tool_output_chars` and `conversation_tool_chars` cap what tools may return
+(a `truncated` marker says so), and `context_window` stops tool use before the model's window overflows.
+
+Budgets that outlive one run (per day, week or month, across runs and processes) are in [Advanced](#advanced).
+
+### Approvals and file access ([examples/05_steering_and_approvals.py](examples/05_steering_and_approvals.py))
+
+A tool whose effects are in `Policy.ask_for` (everything except `read`, by default) needs an `approve(name, arguments)`
+callback, sync or async, which is called before every use; a session that has such a tool and no callback refuses to be
+built. `Policy(deny=frozenset({"network"}))` refuses tools with those effects outright.
+
+The built-in file and command tools take an `Access` object that decides per file and per command, and can ask your user:
+
+```python
+from pyharness import Policy
+from pyharness.access import Access
+from pyharness.tools.workspace import workspace_tools
+
+def confirm(request):                      # request.describe() is a line to show, e.g. "Change: /repo/a.py"
+    return input(request.describe() + "? [y/N] ") == "y"
+
+tools = workspace_tools("/path/to/repo", write=True, access=Access(ask=confirm))   # one Access per run
+session = Session(client, tools, Policy(ask_for=frozenset()))                      # Access already asks
+```
+
+By default `Access` allows reading the workspace and sandboxed commands, and asks about writing, reading outside the
+workspace and commands without a sandbox. Without `ask`, anything that needs an answer is refused.
+
+### Checking answers: hooks ([examples/04_hooks.py](examples/04_hooks.py))
+
+```python
+from pyharness import LoopHooks
+
+def tests_passed(answer, tool_actions):    # tool_actions: every call so far, with name, arguments, output, executed
+    ran = [a for a in tool_actions if a["name"] == "run_tests" and a["executed"]]
+    return None if ran else "Run the tests before you answer."   # None accepts; text goes back to the model
+
+hooks = LoopHooks(validate_answer=tests_passed, max_answer_repairs=2,
+                  finish_notice="No more tool calls. Say what you changed and what is unverified.")
+session = Session(client, tools, hooks=hooks)
+```
+
+A rejected answer is reported as an `answer_rejected` event. Answers are checked only in sessions that have tools.
+`finish_notice` replaces the instruction sent when a limit ends the tool loop.
+
+### Steering a running turn ([examples/05_steering_and_approvals.py](examples/05_steering_and_approvals.py))
 
 ```python
 run = session.send("find the bug")
-...
-message = run.steer("the length comes from the network")   # on the run's event loop
+message = run.steer("the length comes from the network")   # on the event loop that runs the turn
 await run
 print(message.status, message.reason)                       # "delivered", or "undelivered" and why
 ```
 
-- The message is added as a user turn after the tool results and before the next model request. It is only appended, so a
-  cached prompt prefix stays valid.
-- One that arrives while the model writes its answer is sent after that answer, and the model answers again.
-- One that arrives during the tool-free request made when a budget ends, or after the turn, is `undelivered` with the
-  reason. Tasks without tools and `single_tool_call` tasks cannot be steered.
-- Every outcome is a `steering` event. Delivered messages are kept in the history and transcript, marked `steering`.
-- Without a `Session`, pass `LoopHooks(steering=Steering(listener))` and call `put(text)`; `close(reason)` settles what is
-  left when the conversation is over. A conversation that is started again needs a new `Steering`.
-- Only the host steers: never pass tool output or model output to it. Steering grants nothing; tools, policy and approval
-  are unchanged. From another thread, use `loop.call_soon_threadsafe(run.steer, text)`.
+The message is added as a user turn before the next model request. Only your application should steer: never pass tool or
+model output to `steer`. It grants nothing; tools, policy and approval are unchanged. From another thread use
+`loop.call_soon_threadsafe(run.steer, text)`.
 
-## Loop hooks
+### Sessions, transcripts and compaction ([examples/06_sessions_and_transcripts.py](examples/06_sessions_and_transcripts.py))
 
-`LoopHooks` is the host's policy for one tool loop. Pass it as `hooks=` to `Session`, `LLMClient.generate_chat`,
-`LLMService.execute_task`, `TieredLLMService.execute_task` or `AgentRuntime.execute` (with an `LLMService` behind it).
+`session.run(prompt)` is one isolated conversation. `session.send(message)` continues the session's own history, one turn at
+a time. `Session(..., transcript="chat.jsonl")` saves the conversation and reloads it next time. `Compaction(max_tokens=...,
+keep_turns=2)` shrinks a long history between turns: old tool output first, then a model-written summary.
+`session.call_tool(name, arguments)` runs one tool without a model, and `unavailable=callback` hides tools that cannot be
+used right now.
 
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `validate_answer(text, tool_actions)` | `None` | Checks an answer. `None` or `""` accepts it; another string is sent back as one user turn in the same conversation. May be `async`. |
-| `max_answer_repairs` | `2` | How many corrections may be requested. The answer after the last one is returned unchecked. |
-| `finish_notice` | `None` | Replaces the instruction sent when the tool-call budget, the tool-output budget or the deadline ends, exactly as written. |
-| `steering` | `None` | A `Steering` queue: messages the user sends while the loop runs (see below). |
+### Events
 
-- `tool_actions` is a copy of the tool calls so far, each with `name`, `arguments`, `output` and `executed`.
-- A correction consumes no tool call. The model may call tools again if budget remains.
-- If the validator raises or returns another type, the answer is accepted; the failure is logged and reported as an
-  `answer_validator_error` event. A rejected answer is reported as `answer_rejected`, so a listener knows that the
-  text it just received was sent back.
-- Cancelling the run cancels an `async` validator. A rejected answer and its correction enter the conversation
-  together, only after the validator has returned.
-- Not validated: tasks without tools, `single_tool_call` tasks, and the answer to the tool-free request made when a
-  budget ends.
-
-A coding assistant that may only say "done" after the tests passed (`python examples/loop_hooks.py`, offline):
+`run()` and `send()` return an `AgentRun`. Await it for the `RunResult` (`text`, `tool_calls`), or iterate it for events:
 
 ```python
-"""Offline: a coding assistant may only say it is done after the tests have passed."""
-
-import asyncio
-import json
-
-from pyharness import LoopHooks, Session, Tool
-from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
-
-
-def tests_have_passed(text, tool_actions):
-    """``None`` accepts the answer; a message sends the model back, in the same conversation."""
-    runs = [json.loads(a["output"]) for a in tool_actions if a["name"] == "run_tests" and a["executed"]]
-    if runs and runs[-1].get("passed"):
-        return None
-    return "The tests have not passed yet. Run them and fix any failure before you answer."
-
-
-async def main() -> None:
-    run_tests = Tool(
-        name="run_tests",
-        description="Run the project's test suite.",
-        parameters={"type": "object", "properties": {}, "required": []},
-        handler=lambda: {"passed": True},
-    )
-    model = ScriptedModel([
-        "Done, I fixed the bug.",
-        ScriptedReply(calls=[ScriptedCall("1", "run_tests", {})]),
-        "Done, and the tests pass.",
-    ])
-    hooks = LoopHooks(
-        validate_answer=tests_have_passed,
-        finish_notice="No more tool calls. Say what you changed and what is still unverified.",
-    )
-    async with Session(model, [run_tests], hooks=hooks).send("Fix the failing test.") as run:
-        async for event in run:
-            if event.kind == "answer_rejected":
-                print("sent back:", event.data["message"])
-        print((await run).text)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+async with session.run("...") as run:
+    async for event in run:                 # event.kind and event.data
+        print(event.kind)
+    result = await run
 ```
 
-## Request options and timeouts
+Kinds include `turn_start`, `tool_start`, `tool_end`, `usage`, `approval_request`, `approval`, `tool_unavailable`,
+`steering`, `answer_rejected`, `compaction` and `text`. Leaving the `async with` cancels unfinished work.
 
-The model capability `timeout_s` bounds each provider request. The model setting `tool_round_timeout` (seconds) sets a
-shorter bound for requests sent at the reduced reasoning level of tool rounds; a timeout is retried once. Code that
-calls the provider client directly passes `RequestOptions(timeout=...)` as the positional argument of
-`chat_completions`, `responses` or `messages`; it is never part of the request body. The value is httpx's read timeout.
-Replies are not streamed, so it bounds the wait for the reply.
-
-## Changes
-
-- Added `Session(..., unavailable=...)` to offer only the tools that apply in the host's current state and refuse the rest.
-- Added `pyharness.access.Access`: the host's rules (allow, ask, deny) and an `ask` callback for the workspace tools.
-  `read` and `write`/`edit` handlers are now coroutines.
-- Removed CodeAct (`tools/codeact.py`, `tools/python_sandbox.py`): an agent runs code with `bash` in the sandbox.
-  `workspace_tools` is now `read` and `bash` (plus `write`, `edit`); `shell` is renamed `bash`; `find` and `ls` are gone;
-  long command output keeps its beginning and end.
-- Added `pyharness.sandbox.Sandbox` and `tools.workspace.workspace_tools`. Fixed `workspace_write_tools`, which raised
-  `TypeError`. `grep` and `read` accept Latin-1 files and files of any size; `grep` stops after 30 s or at its result
-  limit and resumes with `after=next_after`.
-- Added `task_model` on the services, `Compaction.summarizer`/`prompt`, `Session.call_tool` and `Session.add_exchange`; `execute_task` takes `can_dispatch`.
-- Added `LoopHooks`, `RequestOptions` and the `tool_round_timeout` model setting.
-- The built-in notices sent when the tool budget ends, or after a tool call written as text, no longer ask for JSON.
-  A host that relies on that wording sets `finish_notice`, or states the answer format in its own prompt.
-
-## Trust and safety
-
-No workspace tools are enabled automatically. `workspace_tools(root)` runs `bash` in a bubblewrap sandbox where this
-system offers one (Linux with `bwrap` and user namespaces): the command sees system programs, the workspace (read-only
-unless `write=True`) and a private `/tmp`, with no network and none of the host's environment variables. Such a
-read-only `bash` runs without approval. Where there is no sandbox, commands execute with the operating-system user's
-permissions, and the tool's effects make a session require an `approve` callback and ask before every call.
-`workspace_write_tools(root)` without a `sandbox` argument is always unprotected.
-
-Approval grants
-permission; it does not isolate a tool. Supply only authorized tools and protect credentials, logs and transcripts:
-anything inside the workspace can be read.
-
-### Authorization
-
-Without an `access` argument the file tools refuse any path outside their root. A host that wants to decide, or to let
-the user decide, passes one:
+### Testing without a model ([examples/offline_testing_with_scripted_model.py](examples/offline_testing_with_scripted_model.py))
 
 ```python
-from pyharness.access import Access
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
 
-async def ask(request):                      # request.describe(), request.target, request.action, request.contained
-    return await my_ui.confirm(request.describe())
-
-tools = workspace_tools(repository, write=True, access=Access(ask=ask))   # one Access per run
-session = Session(model, tools, Policy(ask_for=frozenset()))              # access asks, so the session need not
+model = ScriptedModel([ScriptedReply(calls=[ScriptedCall("1", "count_words", {"text": "a b"})]), "Two words."])
+result = await Session(model, [count_words]).run("Count.")
 ```
 
-The default rules allow reading the workspace and sandboxed commands, and ask about writing, reading outside and
-unsandboxed commands. Without `ask`, or without an answer, the request is refused. Pass `Access(rules, ask)` to set your
-own; a rule that returns `DENY` cannot be approved. An unsandboxed command that the user approves can do anything the
-user can.
+`ScriptedModel` replays replies through the same tool loop a real model uses, so your tools, limits, approvals and hooks
+behave as in production. It needs no key and sends nothing.
+
+## Errors
+
+| Problem | What you get |
+| --- | --- |
+| Bad configuration (catalog, policy, tools, missing approve callback, missing key) | `ValueError` with a message that says what to change. |
+| The endpoint answers with an error (wrong key, quota) | `ProviderHTTPError` with `status_code` and `message`. |
+| The endpoint is unreachable or too slow | `ProviderConnectionError` / `ProviderTimeoutError`, after retries with backoff. |
+| `Policy.deadline_s` passes while a request is retried | `pyharness.errors.DeadlineExceeded`. |
+| A durable budget window is exhausted | `pyharness.budgets.BudgetExceededError` (`.breach` says which). |
+| A tool raises, or a call is refused or unavailable | Not raised: the model receives `{"error": ...}` and carries on. |
+
+The `Provider*` classes are in `pyharness.providers.client`.
+
+## Safety
+
+- Nothing is enabled by default: the agent can use only the tools you pass.
+- `workspace_tools(root)` resolves every path (`..` and symlinks included) and refuses anything outside `root` unless your
+  `Access` allows it. Its `bash` runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox where the system
+  has one (Linux): no network, none of your environment variables, the workspace read-only unless `write=True`, a
+  private `/tmp`. Without a sandbox, commands run with your user's permissions, so every call needs approval.
+  `workspace_write_tools(root)` without a `sandbox` is always unprotected.
+- Anything inside the workspace can be read by the agent, `.env` files included. Point it at a narrow directory.
+- Approval grants permission; it does not isolate a tool. Supply only tools you authorize.
+- Prompts and replies are written to disk only if you ask: `LLMClient(audit_log_dir=...)` writes an audit log and
+  `Session(transcript=...)` a transcript. Both hold full conversations, never the API key. Treat them as sensitive.
+
+## Advanced
+
+**Named prompt tasks and model tiers.** `pyharness.service.LLMService` runs named tasks (system prompt, template, model
+settings from a `PromptCatalog`) on a model, and `pyharness.router.TieredLLMService` routes tasks to tiers. A `Session`
+can run on a task with `service.task_model("task")`. Both share the client, retries, usage and audit logs.
+
+**Durable budgets.** A `UsageLedger` stores totals in your own store and enforces soft (warn) and hard (stop) limits per
+`run`, `day`, `week`, `month` or `all`. You choose the windows and their names:
+
+```python
+from pyharness import TokenPricing
+from pyharness.budgets import BudgetWindow, LLMBudgets, UsageLedger
+from pyharness.prompts import PromptCatalog
+from pyharness.service import LLMService
+from pyharness.usage import TokenTracker
+
+# store: your object with add_llm_usage(rows) and load_llm_usage(*, run_key=None, from_date=None) (pyharness.budgets.UsageStore)
+windows = (BudgetWindow(name="day", period="day", label="today", soft_usd=4.0, hard_usd=5.0),)
+ledger = UsageLedger(store, LLMBudgets(windows=windows))
+tracker = TokenTracker()
+tracker.set_sink(ledger.record)
+service = LLMService(client, m.model_name, m.pricing, PromptCatalog({"ask": {"system": "Be brief.", "template": "{question}"}}),
+                     tracker=tracker)
+service.set_request_gate(ledger.before_request)   # raises BudgetExceededError before a request over a hard limit
+answer = await service.execute_task("ask", {"question": "hi"})
+ledger.close()                                     # persists what is pending
+```
+
+Durable budgets apply to requests made through `LLMService`; a plain `Session` is bounded by its `Policy`.
+
+**Request timeouts.** The model capability `timeout_s` bounds each request; `tool_round_timeout` sets a shorter bound for tool
+rounds. Calling the client directly, pass `RequestOptions(timeout=...)`.
+
+**Audit log.** `python -m pyharness.audit manifest.jsonl [--verify-only]` verifies and replays an audit manifest without
+calling a model.
 
 ## Contributing
 
-Install the package and run the offline suite:
-
 ```sh
-python -m pip install .
-python -m unittest discover -s tests -v
+pip install -e ".[dev]"
+python -m unittest discover -s tests
 ```
 
-Tests must not need model credentials or external services. CI also builds a wheel and runs the suite and example
-outside the checkout. Open an issue for non-sensitive bugs; report security issues privately to the maintainers
-through the repository's private vulnerability reporting mechanism when it is enabled. Do not post secrets or
-exploitable details publicly.
+The suite runs offline and needs no key. Report security problems as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-PyHarness is distributed under the [MIT License](LICENSE).
+MIT, see [LICENSE](LICENSE).

@@ -1,19 +1,46 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyharness"
-version = "0.1.0"
-description = "A small Python agent harness: providers, sessions, tools, workflows"
+dynamic = ["version"]
+description = "Embed tool-using LLM agents in your Python application"
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Ivan Granero"}]
 requires-python = ">=3.10"
-dependencies = [
-    "httpx>=0.27",
-    "pydantic>=2.5",
+keywords = ["llm", "agent", "tools", "harness"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Framework :: AsyncIO",
+    "Typing :: Typed",
+    "Private :: Do Not Upload",
 ]
+dependencies = [
+    "httpx>=0.27,<1",
+    "pydantic>=2.5,<3",
+]
+
+[project.optional-dependencies]
+dev = ["build", "coverage"]
+
+[project.scripts]
+pyharness-audit = "pyharness.audit:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "pyharness.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
 namespaces = false
+
+[tool.setuptools.package-data]
+pyharness = ["py.typed"]

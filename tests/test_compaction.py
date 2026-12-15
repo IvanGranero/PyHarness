@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pyharness import Session, Tool
 from pyharness.context import Compaction, digest_tool_outputs
-from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
 
 BIG = "x" * 4000
 

@@ -8,11 +8,10 @@ import unittest
 import httpx
 
 from pyharness import Policy, Session, Tool
-from pyharness.providers.scripted import ScriptedCall, ScriptedReply, outcomes
-from pyharness.agent_loop import agent_loop
+from pyharness.testing import ScriptedCall, ScriptedReply, outcomes
 from pyharness.errors import DeadlineExceeded
 from pyharness.providers.client import LLMClient
-from pyharness.providers.scripted import ScriptedModel
+from pyharness.testing import ScriptedModel
 from pyharness.tool_loop import (
     DEADLINE_NOTICE, MAX_RETRY_REPLIES, Reply, RetryRepliesExceeded, ToolCall, run_single_call, run_tool_loop,
 )
@@ -172,18 +171,6 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("deadline_s", bodies[0])  # a harness setting, not a model parameter
         self.assertEqual(outcomes.classify_failure(str(raised.exception)), "deadline")
         self.assertFalse(outcomes.deadline_passed())  # the scope ended with the call
-
-    async def test_agent_loop_does_not_repeat_an_attempt_that_ran_out_of_time(self):
-        attempts = []
-
-        async def step(attempt, directive):
-            attempts.append(attempt)
-            raise DeadlineExceeded("out of time")
-
-        events = [event async for event in agent_loop(context_id="c", max_attempts=3, step=step)]
-        self.assertEqual(attempts, [1])
-        self.assertEqual(events[-1].kind, "final")
-        self.assertEqual(events[-1].data["failure_class"], "deadline")
 
 
 class ToolTextTests(unittest.IsolatedAsyncioTestCase):

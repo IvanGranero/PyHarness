@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from pyharness import Policy, Session
-from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
 from pyharness.sandbox import Sandbox
 from pyharness.tools import workspace
 from pyharness.tools.workspace import bash_tool, workspace_read_tools, workspace_tools, workspace_write_tools

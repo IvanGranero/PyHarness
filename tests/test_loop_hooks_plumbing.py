@@ -12,7 +12,7 @@ from pyharness import LoopHooks, Session, Tool
 from pyharness.context import split_for_compaction
 from pyharness.prompts import PromptCatalog
 from pyharness.providers.client import LLMClient
-from pyharness.providers.scripted import ScriptedModel
+from pyharness.testing import ScriptedModel
 from pyharness.router import TieredLLMService
 from pyharness.runtime import AgentRuntime
 from pyharness.service import LLMService

@@ -38,6 +38,8 @@ from pyharness.access import Access, Request
 from pyharness.harness import Tool
 from pyharness.sandbox import Sandbox
 
+__all__ = ["Workspace", "bash_tool", "workspace_read_tools", "workspace_tools", "workspace_write_tools"]
+
 MAX_READ_LINES = 2000
 MAX_LINE_CHARS = 2000
 MAX_RESULT_CHARS = 16000  # leaves room for JSON escaping under the default per-result limit
@@ -230,6 +232,7 @@ def _search(workspace: Workspace, expression: re.Pattern[str], start: Path, glob
 
 
 def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> list[Tool]:
+    """``read`` and ``grep`` for an agent that must search files without running commands."""
     workspace = Workspace(root, access)
 
     def read_lines(target: Path, path: str, offset: int, limit: int) -> dict[str, Any]:

@@ -315,7 +315,7 @@ def safe_json_loads(raw: str | None) -> dict[str, Any]:
         parsed = None
     if isinstance(parsed, dict):
         return parsed
-    logger.warning("Tool call arguments were not a valid JSON object (%d chars): %.200r", len(raw), raw)
+    logger.warning("Tool call arguments were not a valid JSON object (%d chars)", len(raw))
     return InvalidToolArguments(str(raw))
 
 

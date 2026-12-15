@@ -12,7 +12,7 @@ import httpx
 from pyharness import LoopHooks, Session, Steering, Tool
 from pyharness.context import split_for_compaction
 from pyharness.providers.client import LLMClient
-from pyharness.providers.scripted import ScriptedCall, ScriptedModel, ScriptedReply
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
 from pyharness.tool_loop import Reply, run_tool_loop
 
 LOOK = {"name": "look", "description": "Look.", "parameters": {"type": "object", "properties": {}, "required": []}}
