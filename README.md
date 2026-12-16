@@ -3,6 +3,8 @@
 PyHarness lets you put a tool-using LLM agent inside your own Python application. You give it a model, the tools the
 agent may use and the limits it must respect. It runs the conversation on your event loop, asks you before anything
 risky, and reports every step as an event. No server, database or GUI is needed.
+It supports [progressive disclosure of tools](#progressive-disclosure-of-tools): the model is offered only the tools
+that apply now.
 
 ## Install
 
@@ -78,6 +80,80 @@ A `Tool` is a name, a description, a JSON schema for its arguments and a handler
 the model as JSON. An exception does not end the run: the model is told the tool failed and can try something else.
 `effects` says what a tool does outside the conversation: `read` (the default), `write`, `exec`, `network`, `destructive`.
 
+### Progressive disclosure of tools
+
+Progressive disclosure means the model sees only the tools it needs now, instead of every tool the application has.
+Fewer definitions cost fewer tokens on each request and leave the model fewer wrong choices. PyHarness supports it
+with the pieces below. It has no built-in tool search: your application decides what is offered.
+
+**1. A smaller tool set per task.** The simplest form: build each `Session` with only the tools that task needs, for
+example read tools for a reviewer and write tools for an implementer. Keep one place that maps a task to its tool names.
+
+**2. Tools offered by application state.** `Session(..., unavailable=callback)`: `callback()` returns
+`{tool name: reason}` for the tools that cannot be used now.
+
+```python
+rules = {"stop_job": lambda: None if job.running else "No job is running.",
+         "start_job": lambda: "A job is already running." if job.running else None}
+
+def unavailable():
+    return {name: reason for name, rule in rules.items() if (reason := rule())}
+
+session = Session(client, tools, unavailable=unavailable)
+```
+
+- It is asked once when a turn starts and once per `call_tool`, not between the tool rounds of a turn.
+- A hidden tool is left out of the request. If it is called anyway, it does not run: the model receives the reason.
+- Every name returned must be a tool of the session; an unknown name, or an exception in the callback, fails the turn.
+- Providers key their prompt cache on the tool list, so pass the tools that are always offered first and the
+  conditional ones last.
+
+**3. Tools the model asks for.** Register every tool, hide the optional groups, and give the model one tool that loads a
+group. Because the offered list is fixed for a turn, a loaded group appears in the **next** turn, so your application
+sends a follow-up message:
+
+```python
+from pyharness import Session, Tool
+
+def disclosing_session(model, core, groups, **options):
+    """``core``: tools always offered. ``groups``: {group name: (one line about it, [tools])}."""
+    loaded = set()
+
+    def load_tools(group):
+        if group not in groups:
+            return {"error": f"Unknown group. Choose one of: {', '.join(groups)}"}
+        loaded.add(group)
+        return {"loaded": [t.name for t in groups[group][1]], "note": "Callable from your next turn. End this turn now."}
+
+    menu = " ".join(f"{name}: {about}" for name, (about, _) in groups.items())
+    loader = Tool("load_tools", "Make a group of tools available. Groups: " + menu,
+                  {"type": "object", "properties": {"group": {"type": "string", "enum": list(groups)}},
+                   "required": ["group"]}, handler=load_tools)
+
+    def unavailable():
+        return {t.name: f"Call load_tools('{name}') first." for name, (_, members) in groups.items()
+                if name not in loaded for t in members}
+
+    tools = [*core, loader, *(t for _, members in groups.values() for t in members)]
+    return Session(model, tools, unavailable=unavailable, **options), loaded
+
+async def answer(session, loaded, prompt):
+    before = set(loaded)
+    result = await session.send(prompt)
+    while loaded != before:               # ends: each pass needs a group that was not loaded yet
+        before = set(loaded)
+        result = await session.send("The tools you loaded are now available. Continue with my request.")
+    return result
+```
+
+Use `send`, not `run`, so the follow-up turn sees the conversation. `Policy` limits apply to each turn separately.
+Loading a group grants no permission: `Policy.deny`, approval and the other guards apply to its tools as always.
+
+**4. Results disclosed in steps.** The same idea applies to what a tool returns. Return a bounded first answer that says
+it is cut and how to get more (`{"items": [...], "truncated": true, "next_offset": 40}`), and take `offset` as an
+argument. A few tools that each answer a whole question in sections are often better than many narrow ones.
+`Policy.tool_output_chars` cuts what is over the limit, but it cannot offer the next page; your tool can.
+
 ### Limits and budgets ([examples/03_budgets_and_limits.py](examples/03_budgets_and_limits.py))
 
 ```python
@@ -151,8 +227,8 @@ model output to `steer`. It grants nothing; tools, policy and approval are uncha
 `session.run(prompt)` is one isolated conversation. `session.send(message)` continues the session's own history, one turn at
 a time. `Session(..., transcript="chat.jsonl")` saves the conversation and reloads it next time. `Compaction(max_tokens=...,
 keep_turns=2)` shrinks a long history between turns: old tool output first, then a model-written summary.
-`session.call_tool(name, arguments)` runs one tool without a model, and `unavailable=callback` hides tools that cannot be
-used right now.
+`session.call_tool(name, arguments)` runs one tool without a model. To offer only some tools at a time, see
+[Progressive disclosure of tools](#progressive-disclosure-of-tools).
 
 ### Events
 
