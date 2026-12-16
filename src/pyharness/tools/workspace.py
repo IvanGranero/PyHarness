@@ -3,14 +3,19 @@
 ``workspace_tools(root)`` returns ``read`` and ``bash``, plus ``write`` and ``edit`` with ``write=True``: enough for an
 agent to look around, compute and change files. ``workspace_read_tools(root)`` returns ``read`` and ``grep`` for an agent
 that must search without running commands (no sandbox on the system, or output that has to be file content).
-``bash_tool(root)`` is the command tool alone. Nothing registers these tools by itself.
+``bash_tool(root)`` is the command tool alone, and ``command_tool`` builds a host's own tool that runs a program the same
+way (``examples/07_python_tool.py``). Nothing registers these tools by itself.
 
 Every path argument is resolved (symlinks and ``..`` included). Without an ``access`` argument a path outside ``root``
 is refused. With one (``pyharness.access.Access``) the host's rules decide every read, write and command, and may ask the
 user; a session that uses it sets ``Policy(ask_for=frozenset())`` so the user is not asked twice. ``bash`` runs inside a
 ``pyharness.sandbox.Sandbox`` when this system offers one: the command can then do no more than the file tools, so its
-effect is ``read`` (``write`` when the sandbox has write roots). Without a sandbox a command can reach anything the
-operating-system user can, and its effects (``exec``, ``write``, ``network``) make a session ask before every call.
+effect is ``read`` (``write`` when the sandbox has write roots, plus ``network`` when it has the network). Without a
+sandbox (Windows, macOS) a command can reach anything the operating-system user can, and its effects (``exec``,
+``write``, ``network``) make a session ask before every call.
+
+``python`` in a command is the interpreter running the host. On Windows the shell is Git Bash when Git is installed, else
+PowerShell; the ``PYHARNESS_SHELL`` environment variable or the ``shell`` argument overrides it.
 
 Files that are not UTF-8 are read as Latin-1, which keeps every byte. Every result is size-capped and says
 ``truncated``; a ``grep`` that stops early also says where to continue (``next_after``).
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import ntpath
 import os
 import re
 import shutil
@@ -29,16 +35,18 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from pyharness.access import Access, Request
 from pyharness.harness import Tool
 from pyharness.sandbox import Sandbox
 
-__all__ = ["Workspace", "bash_tool", "workspace_read_tools", "workspace_tools", "workspace_write_tools"]
+__all__ = ["Command", "Workspace", "bash_tool", "command_tool", "workspace_read_tools", "workspace_tools",
+           "workspace_write_tools"]
 
 MAX_READ_LINES = 2000
 MAX_LINE_CHARS = 2000
@@ -286,12 +294,61 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
     ]
 
 
+def _shell_prefix(program: str) -> list[str]:
+    name = ntpath.basename(program).lower().removesuffix(".exe")
+    if name in ("pwsh", "powershell"):
+        return [program, "-NoProfile", "-NonInteractive", "-Command"]
+    return [program, "/d", "/s", "/c"] if name == "cmd" else [program, "-c"]
+
+
+def _git_bash(environ: Mapping[str, str], which: Callable[[str], str | None],
+              exists: Callable[[str], bool]) -> str | None:
+    """The ``bash.exe`` of Git for Windows, or another one that is not WSL's: WSL sees a different file system."""
+    candidates = [ntpath.join(environ[name], "Git", "bin", "bash.exe")
+                  for name in ("ProgramFiles", "ProgramFiles(x86)") if environ.get(name)]
+    if git := which("git"):  # <Git>\cmd\git.exe or <Git>\mingw64\bin\git.exe
+        candidates += [str(parent / "bin" / "bash.exe") for parent in list(PureWindowsPath(git).parents)[:3]]
+    for directory in environ.get("PATH", "").split(";"):
+        # System32 and WindowsApps hold the launchers of WSL.
+        if directory and not {"system32", "sysnative", "windowsapps"} & set(directory.lower().split("\\")):
+            candidates.append(ntpath.join(directory, "bash.exe"))
+    return next((candidate for candidate in candidates if exists(candidate)), None)
+
+
+def resolve_shell(windows: bool, environ: Mapping[str, str], which: Callable[[str], str | None],
+                  exists: Callable[[str], bool]) -> list[str]:
+    """``default_shell`` for a system described by the arguments."""
+    if program := environ.get("PYHARNESS_SHELL"):
+        return _shell_prefix(program)
+    if not windows:
+        return [which("bash") or "/bin/sh", "-c"]
+    return _shell_prefix(_git_bash(environ, which, exists) or which("pwsh") or which("powershell") or "powershell.exe")
+
+
 def default_shell() -> list[str]:
     """The command prefix ``shell`` runs a command with on this system."""
+    return resolve_shell(os.name == "nt", os.environ, shutil.which, os.path.isfile)
+
+
+def _shell_command(prefix: Sequence[str], command: str, windows: bool) -> tuple[list[str], dict[str, str]]:
+    """``(argv, variables)`` that run ``command``. Git Bash cuts long quoted arguments (after about 8 KB), so on Windows
+    it reads the command from a variable."""
+    if windows and ntpath.basename(prefix[0]).lower() in ("bash", "bash.exe") and prefix[-1] == "-c":
+        script = 'c=$PYHARNESS_COMMAND; unset PYHARNESS_COMMAND; eval "$c"'
+        return [*prefix, script], {"PYHARNESS_COMMAND": command}
+    return [*prefix, command], {}
+
+
+def _host_environment(python: str | None, variables: Mapping[str, str]) -> dict[str, str]:
+    """The environment of a command that runs without a sandbox: the host's, with the directory of ``python`` first on
+    PATH (on Windows this also keeps the Store's ``python`` alias from answering)."""
+    environment = dict(os.environ)
+    if python:
+        environment["PATH"] = os.pathsep.join(filter(None, [str(Path(python).parent), environment.get("PATH")]))
     if os.name == "nt":
-        program = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
-        return [program, "-NoProfile", "-NonInteractive", "-Command"]
-    return [shutil.which("bash") or "/bin/sh", "-c"]
+        environment.setdefault("PYTHONUTF8", "1")  # output is decoded as UTF-8
+    environment.update(variables)
+    return environment
 
 
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
@@ -322,44 +379,73 @@ def _output(stream, limit: int) -> tuple[str, bool]:
     return head.decode("utf-8", errors="replace") + omitted + tail.decode("utf-8", errors="replace"), True
 
 
-def bash_tool(root: str | Path, *, sandbox: Sandbox | None = None, shell: list[str] | None = None,
-              access: Access | None = None, max_output_bytes: int = MAX_COMMAND_OUTPUT_BYTES,
-              max_timeout_s: int = MAX_COMMAND_TIMEOUT_S) -> Tool:
-    """Run commands in ``root``. Without a ``sandbox`` argument the one this system offers is detected, with ``root``
-    read-only. ``shell`` overrides the command prefix, for example ``["/bin/zsh", "-c"]``."""
+@dataclass(frozen=True)
+class Command:
+    """What one call of a ``command_tool`` runs. ``target`` is what ``Access`` shows the user and remembers the answer
+    for, so it must hold everything that decides what runs (``argv``, ``stdin`` and ``env``)."""
+
+    argv: Sequence[str]
+    target: str
+    stdin: bytes | None = None
+    env: Mapping[str, str] = field(default_factory=dict)
+
+
+def command_tool(name: str, description: str, parameters: Mapping[str, Any], build: Callable[..., Command],
+                 root: str | Path, *, sandbox: Sandbox | None = None, access: Access | None = None,
+                 env: Mapping[str, str] | None = None, max_output_bytes: int = MAX_COMMAND_OUTPUT_BYTES,
+                 max_timeout_s: int = MAX_COMMAND_TIMEOUT_S) -> Tool:
+    """A tool that runs a program in ``root`` with the sandbox, approval, time limit and output limit of ``bash``.
+
+    ``build`` takes the arguments ``parameters`` describes and returns the ``Command`` to run; ``timeout_s`` is added
+    here. ``sandbox.python_path`` names the interpreter for a Python command. Without a ``sandbox`` argument the one this
+    system offers is detected, with ``root`` read-only. ``env`` holds variables set on top of the command's environment.
+    The description gets a sentence about the sandbox."""
     workspace = Workspace(root)
-    prefix = list(shell or default_shell())
     if sandbox is None:
         sandbox = Sandbox.detect(read_roots=[workspace.root])
+    if "timeout_s" in parameters.get("properties", {}):
+        raise ValueError("timeout_s is added by command_tool")
     if sandbox.available:
         if not any(root == workspace.root or root in workspace.root.parents
                    for root in (*sandbox.read_roots, *sandbox.write_roots)):
             raise ValueError(f"The sandbox does not include the workspace {workspace.root}")
-        effects = frozenset({"write"} if sandbox.write_roots else {"read"})
+        effects = {"write"} if sandbox.write_roots else {"read"}
+        if sandbox.network:
+            effects.add("network")
+        network = "network access" if sandbox.network else "no network"
         changes = "can change files" if sandbox.write_roots else "cannot change files"
-        limits = f" It runs in a sandbox: no network, {changes}, only /tmp is private scratch space."
+        limits = f" It runs in a sandbox: {network}, {changes}, only /tmp is private scratch space."
     else:
-        effects = frozenset({"exec", "write", "network"})
+        effects = {"exec", "write", "network"}
         limits = ""
 
-    contained = sandbox.available and not sandbox.write_roots
+    contained = sandbox.available and not sandbox.write_roots and not sandbox.network
 
-    async def run(command: str, timeout_s: int = 120) -> dict[str, Any]:
+    async def run(*args: Any, timeout_s: int = 120, **arguments: Any) -> dict[str, Any]:
+        command = build(*args, **arguments)
         if access is not None:
-            await access.check(Request("run", command, contained))
+            await access.check(Request("run", command.target, contained, network=sandbox.available and sandbox.network,
+                                       writes=sandbox.available and bool(sandbox.write_roots)))
         timeout = max(1, min(timeout_s, max_timeout_s))
-        argv = [*prefix, command]
+        argv = list(command.argv)
+        variables = {**(env or {}), **command.env}
         options: dict[str, Any] = (
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
         )
         if sandbox.available:
             argv = sandbox.command(argv, workspace.root)
             options.update(sandbox.process_options())
-        # Output goes to a file, so a background child that keeps it open cannot block the result.
-        with tempfile.TemporaryFile() as output:
+            options["env"].update(variables)
+        else:
+            options["env"] = _host_environment(sandbox.python, variables)
+        # Input and output are files, so neither a full pipe nor a background child that keeps one open can block.
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as given:
+            if command.stdin is not None:
+                given.write(command.stdin)
+                given.seek(0)
             process = await asyncio.create_subprocess_exec(
-                *argv, cwd=workspace.root, stdin=asyncio.subprocess.DEVNULL, stdout=output,
-                stderr=asyncio.subprocess.STDOUT, **options,
+                *argv, cwd=workspace.root, stdin=asyncio.subprocess.DEVNULL if command.stdin is None else given,
+                stdout=output, stderr=asyncio.subprocess.STDOUT, **options,
             )
             timed_out = False
             try:
@@ -377,10 +463,26 @@ def bash_tool(root: str | Path, *, sandbox: Sandbox | None = None, shell: list[s
             result["error"] = f"The command was stopped after {timeout} seconds"
         return result
 
-    return Tool("bash", f"Run a command with {Path(prefix[0]).name} in the workspace directory.{limits}",
-                _schema(["command"], command=_string("Command line"),
-                        timeout_s=_integer(f"Seconds before it is stopped, at most {max_timeout_s}")),
-                run, effects=effects)
+    schema = {**parameters, "properties": {**parameters.get("properties", {}),
+                                           "timeout_s": _integer(f"Seconds before it is stopped, at most {max_timeout_s}")}}
+    return Tool(name, description + limits, schema, run, effects=frozenset(effects))
+
+
+def bash_tool(root: str | Path, *, sandbox: Sandbox | None = None, shell: list[str] | None = None,
+              access: Access | None = None, env: Mapping[str, str] | None = None,
+              max_output_bytes: int = MAX_COMMAND_OUTPUT_BYTES, max_timeout_s: int = MAX_COMMAND_TIMEOUT_S) -> Tool:
+    """Run commands in ``root``. Without a ``sandbox`` argument the one this system offers is detected, with ``root``
+    read-only. ``shell`` overrides the command prefix, for example ``["/bin/zsh", "-c"]``; ``env`` holds variables set on
+    top of the command's environment."""
+    prefix = list(shell or default_shell())
+
+    def build(command: str) -> Command:
+        argv, variables = _shell_command(prefix, command, os.name == "nt")
+        return Command(argv, command, env=variables)
+
+    return command_tool("bash", f"Run a command with {Path(prefix[0]).name} in the workspace directory.",
+                        _schema(["command"], command=_string("Command line")), build, root, sandbox=sandbox,
+                        access=access, env=env, max_output_bytes=max_output_bytes, max_timeout_s=max_timeout_s)
 
 
 def _file_write_tools(workspace: Workspace) -> list[Tool]:

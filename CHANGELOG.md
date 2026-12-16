@@ -17,6 +17,9 @@ compatible where possible, but carry no stable-version guarantee yet.
 - `pyharness.access.Access`: allow / ask / deny rules and an `ask` callback for the workspace tools.
 - `pyharness.sandbox.Sandbox` and `pyharness.tools.workspace` (`read`, `grep`, `bash`, `write`, `edit`); `bash` runs in a
   bubblewrap sandbox where available.
+- Commands get the host application's Python (and virtual environment) as `python`; `Sandbox.detect(python=..., network=...)`.
+- `command_tool` builds a host's own command tool with the sandbox, approval and limits of `bash`.
+- On Windows `bash` uses Git Bash when installed, else PowerShell; `PYHARNESS_SHELL` overrides the shell.
 - `UsageLedger` and `LLMBudgets`: host-declared budget windows (`run`, `day`, `week`, `month`, `all`) with soft and hard limits.
 - `pyharness.testing.ScriptedModel` for offline tests.
 - Named prompt tasks and tiers: `pyharness.service`, `pyharness.router`.

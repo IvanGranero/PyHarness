@@ -75,6 +75,11 @@ class ExampleTests(unittest.IsolatedAsyncioTestCase):
         model = ScriptedModel(["Hello Ada.", "4", "Your name is Ada."])
         await example("06_sessions_and_transcripts.py").main(model, PRICING)
 
+    async def test_07_python_tool(self):
+        code = "import csv; print(sum(int(r['amount']) for r in csv.DictReader(open('sales.csv'))))"
+        model = ScriptedModel([calls(("python", {"code": code})), "7."])
+        await example("07_python_tool.py").main(model, PRICING, approve=lambda name, arguments: True)
+
     async def test_offline_example_needs_no_model(self):
         await example("offline_testing_with_scripted_model.py").main()
 

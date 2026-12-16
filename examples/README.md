@@ -10,6 +10,7 @@ Each file is one concept from the [README](../README.md), small enough to read i
 | [04_hooks.py](04_hooks.py) | `LoopHooks`: reject an answer and send the model back; the finish notice. |
 | [05_steering_and_approvals.py](05_steering_and_approvals.py) | Workspace file and command tools with `Access`; steering a running turn. |
 | [06_sessions_and_transcripts.py](06_sessions_and_transcripts.py) | A conversation over several turns, saved to a file and reloaded, with compaction. |
+| [07_python_tool.py](07_python_tool.py) | Your own `python` tool with `command_tool`: sandbox, approval and limits included. |
 | [offline_testing_with_scripted_model.py](offline_testing_with_scripted_model.py) | **Offline, no key.** Test your tools, policy and hooks with `ScriptedModel`. |
 
 ## Running them

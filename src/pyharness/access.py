@@ -33,16 +33,23 @@ __all__ = ["ALLOW", "ASK", "DENY", "Access", "AccessDenied", "Request", "default
 class Request:
     """``action`` is ``read``, ``write`` or ``run``. ``target`` is a resolved absolute path, or the command line.
     ``contained`` means: for read and write, the path is inside the workspace; for run, the command runs in a sandbox that
-    can change nothing."""
+    can change nothing and has no network. ``writes`` and ``network`` say that a command runs in a sandbox which lets it
+    change files, or use the network."""
 
     action: str
     target: str
     contained: bool
+    network: bool = False
+    writes: bool = False
 
     def describe(self) -> str:
         """One line to show the user. Show ``target`` as it is: it is what will be read, changed or run."""
         what = {"read": "Read", "write": "Change", "run": "Run"}.get(self.action, self.action)
-        if not self.contained:
+        if self.network:
+            what += " with network access"
+        if self.writes:
+            what += " in a sandbox that can change files"
+        if not (self.contained or self.network or self.writes):
             what += " without a sandbox" if self.action == "run" else " outside the workspace"
         return f"{what}: {self.target}"
 
