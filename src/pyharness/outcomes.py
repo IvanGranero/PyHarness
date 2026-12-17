@@ -173,10 +173,11 @@ def track_context(context_id: str) -> Iterator[None]:
 _deadline: ContextVar[float | None] = ContextVar("pyharness_deadline", default=None)
 
 
-def set_deadline(seconds: float | None) -> Token | None:
+def set_deadline(seconds: float | None, *, detached: bool = False) -> Token | None:
     """Give the work in this context ``seconds`` from now; ``None`` sets nothing. Pass the result to ``reset_deadline``.
 
-    A nested budget never extends an enclosing one. The tool loop checks it before each request and each tool call, and
+    A nested budget never extends an enclosing one, unless it is ``detached``: work that has a budget of its own (a tool
+    running a whole conversation) then ends by that budget and not by the enclosing one. The tool loop checks it before each request and each tool call, and
     the provider layer before each retry of a request; a request already in flight runs to its own timeout."""
     if seconds is None:
         return None
@@ -184,7 +185,7 @@ def set_deadline(seconds: float | None) -> Token | None:
         raise ValueError("a deadline must be a positive number of seconds")
     limit = time.monotonic() + seconds
     outer = _deadline.get()
-    return _deadline.set(limit if outer is None else min(outer, limit))
+    return _deadline.set(limit if outer is None or detached else min(outer, limit))
 
 
 def reset_deadline(token: Token | None) -> None:
@@ -193,8 +194,8 @@ def reset_deadline(token: Token | None) -> None:
 
 
 @contextmanager
-def deadline_scope(seconds: float | None) -> Iterator[None]:
-    token = set_deadline(seconds)
+def deadline_scope(seconds: float | None, *, detached: bool = False) -> Iterator[None]:
+    token = set_deadline(seconds, detached=detached)
     try:
         yield
     finally:

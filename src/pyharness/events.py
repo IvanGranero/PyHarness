@@ -6,12 +6,14 @@ deltas are merged, and the stream ends with exactly one terminal event (``done``
 the ``async with`` block cancels an unfinished run and waits for its cleanup; ``break`` only stops listening.
 
 Code that runs inside a run (a provider retrying a request, a tool) reports through ``emit``, which does nothing when no
-run is active.
+run is active. It may be called from an async handler or from a sync one (which runs in a worker thread). A nested
+``Session`` reports to its own ``AgentRun``; a tool that wants those events in the enclosing run re-emits them.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -45,10 +47,12 @@ class AgentRun:
 
     def __init__(self, operation: Callable[[], Awaitable[Any]], steering: Any = None) -> None:
         self._steering = steering  # a ``tool_loop.Steering``, when the run can be steered
+        self._loop = asyncio.get_running_loop()
+        self._thread = threading.get_ident()
         self._events: deque[AgentEvent] = deque()
         self._changed = asyncio.Event()
         self._closed = False
-        self._task = asyncio.get_running_loop().create_task(self._execute(operation))
+        self._task = self._loop.create_task(self._execute(operation))
         self._task.add_done_callback(self._finished)
 
     def _push(self, event: AgentEvent) -> None:
@@ -65,8 +69,16 @@ class AgentRun:
             self._push(event)
             self._closed = True
 
+    def _receive(self, event: AgentEvent) -> None:
+        """The sink: events from a worker thread are handed to the run's loop, which owns the buffer."""
+        if threading.get_ident() == self._thread:
+            self._push(event)
+        else:
+            with suppress(RuntimeError):  # the loop is closed: nobody is listening
+                self._loop.call_soon_threadsafe(self._push, event)
+
     async def _execute(self, operation: Callable[[], Awaitable[Any]]) -> Any:
-        token = _sink.set(self._push)
+        token = _sink.set(self._receive)
         try:
             result = await operation()
         except asyncio.CancelledError:

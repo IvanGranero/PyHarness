@@ -22,6 +22,8 @@ compatible where possible, but carry no stable-version guarantee yet.
 - Commands get the host application's Python (and virtual environment) as `python`; `Sandbox.detect(python=..., network=...)`.
 - `command_tool` builds a host's own command tool with the sandbox, approval and limits of `bash`.
 - On Windows `bash` uses Git Bash when installed, else PowerShell; `PYHARNESS_SHELL` overrides the shell.
+- Tools that do nested work: `Tool.deadline_s` (a budget of the tool's own), spending of nested sessions and
+  `pyharness.charge` counted toward the turn's limits, and `pyharness.emit` (thread-safe) for events from handlers.
 - `UsageLedger` and `LLMBudgets`: host-declared budget windows (`run`, `day`, `week`, `month`, `all`) with soft and hard limits.
 - `pyharness.testing.ScriptedModel` for offline tests.
 - Named prompt tasks and tiers: `pyharness.service`, `pyharness.router`.

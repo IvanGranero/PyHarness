@@ -137,7 +137,30 @@ save_note = Tool(
 | --- | --- |
 | `effects` | What the tool does outside the conversation: `read` (default), `write`, `exec`, `network`, `destructive`. |
 | `cacheable` | An identical call within the same turn returns the first result without running again. Use only for stable reads. |
+| `deadline_s` | A wall-clock budget for this tool alone, in place of the turn's (none). See [Tools that do nested work](#tools-that-do-nested-work). |
 | `maxLength` in the schema | A longer string argument is rejected before your handler runs. |
+
+### Tools that do nested work
+
+A tool may run a whole `Session` of its own, or call a paid service. Three things make that fit the turn around it:
+
+- `Tool(..., deadline_s=600)`: the handler runs under its own 600 seconds, not what is left of the turn's `Policy.deadline_s`.
+  Work inside the handler (an inner session's loop, provider retries) ends by that budget. The turn waits for the tool,
+  then ends by its own deadline as usual.
+- Spending counts toward the turn. A `Session` run inside a tool is added to the turn's `max_usd` and `max_total_tokens`
+  automatically, at its own pricing. For other paid work, call `pyharness.charge(usd=0.02, tokens=0)`; it does nothing
+  outside a run.
+- `pyharness.emit(kind, **data)` sends an event to the enclosing run, from an async or a sync handler. An inner session's
+  events go to the inner run; re-emit the ones you want the outer stream to show.
+
+```python
+async def investigate(question: str) -> str:
+    emit("progress", step="started")
+    inner = Session(client, tools, Policy(deadline_s=600), pricing=m.pricing)
+    return (await inner.run(question)).text
+
+Tool("investigate", "Look into a question in depth.", schema, investigate, deadline_s=600)
+```
 
 `pyharness.tools.text_stats.text_stats()` is a ready-made tool that only counts characters and words; it is useful as a
 first test.
@@ -211,6 +234,8 @@ async with session.run("...") as run:
 | `text` | `text`, the answer |
 | `done`, `error`, `cancelled` | The last event: `result`, or `error` and `exception` |
 
+A tool may add its own kinds with `pyharness.emit` (see [Tools that do nested work](#tools-that-do-nested-work)).
+
 `run.cancel()` stops the turn, and so does leaving the `async with` block early.
 
 ## Limits ([examples/03_budgets_and_limits.py](examples/03_budgets_and_limits.py))
@@ -232,6 +257,8 @@ session = Session(client, tools, policy, pricing=m.pricing)   # max_usd needs th
 | `context_window`, `context_fraction` | Stop using tools when a request reaches this share of the window (none, 0.85). |
 | `ask_for` | Effects that need approval (`write`, `exec`, `network`, `destructive`). |
 | `deny` | Effects that are refused outright (none). |
+
+`max_usd` and `max_total_tokens` also count what a tool spends: sessions it runs, and `pyharness.charge(...)`.
 
 When a limit is reached, no further tool runs and the model is asked for its final answer from what it has. A cut result
 says `truncated`. For limits across runs, see [Durable budgets](#durable-budgets).

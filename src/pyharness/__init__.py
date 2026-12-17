@@ -10,12 +10,13 @@ __version__ = "0.1.0"
 
 from .catalog import CatalogModel, load_catalog
 from .context import Compaction
-from .events import AgentEvent, AgentRun
-from .harness import Model, RunResult, Session, Tool
+from .events import AgentEvent, AgentRun, emit
+from .harness import Model, RunResult, Session, Tool, charge
 from .policy import Policy
 from .providers.client import LLMClient
 from .tool_loop import LoopHooks, Steering, SteeringMessage
 from .usage import TokenPricing
 
 __all__ = ["AgentEvent", "AgentRun", "CatalogModel", "Compaction", "LLMClient", "LoopHooks", "Model", "Policy",
-           "RunResult", "Session", "Steering", "SteeringMessage", "TokenPricing", "Tool", "__version__", "load_catalog"]
+           "RunResult", "Session", "Steering", "SteeringMessage", "TokenPricing", "Tool", "__version__", "charge", "emit",
+           "load_catalog"]

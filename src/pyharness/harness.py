@@ -16,8 +16,10 @@ import asyncio
 import copy
 import inspect
 import json
+import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -36,7 +38,7 @@ from pyharness.transcript import Transcript
 from pyharness.usage import TokenPricing, TokenTracker
 
 
-__all__ = ["Approver", "Model", "RunResult", "Session", "Tool"]
+__all__ = ["Approver", "Model", "RunResult", "Session", "Tool", "charge"]
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,11 @@ class Tool:
 
     ``effects`` says what the tool may do outside the conversation (``pyharness.policy.EFFECTS``). A tool whose effects meet
     the policy's ``ask_for`` needs the session's ``approve`` callback before every call; one that meets ``deny`` is refused
-    when the session is built."""
+    when the session is built.
+
+    ``deadline_s`` gives the handler a wall-clock budget of its own, in place of the turn's: use it for a tool that does
+    long work, such as running a whole conversation of its own. The work inside sees that budget as its deadline; the
+    turn that called the tool waits for it and then ends by its own deadline as usual."""
 
     name: str
     description: str
@@ -53,8 +59,11 @@ class Tool:
     handler: Callable[..., Any]
     cacheable: bool = False
     effects: frozenset[str] = frozenset({"read"})
+    deadline_s: float | None = None
 
     def __post_init__(self) -> None:
+        if self.deadline_s is not None and not self.deadline_s > 0:
+            raise ValueError(f"Tool {self.name!r}: deadline_s must be a positive number of seconds")
         unknown = set(self.effects) - EFFECTS
         if unknown:
             raise ValueError(f"Tool {self.name!r} has unknown effects: {', '.join(sorted(unknown))}")
@@ -86,6 +95,21 @@ class RunResult:
     text: str
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     context_id: str = ""
+
+
+# Where a turn counts what it spends, as ``(tokens, usd)``: a nested turn passes what it spends on to the turn around it.
+_meter: ContextVar[Callable[[int, float], None] | None] = ContextVar("pyharness_spend_meter", default=None)
+
+
+def charge(*, usd: float = 0.0, tokens: int = 0) -> None:
+    """Count spending a tool made outside the session's own requests (a paid API, a provider call of its own) toward the
+    ``max_usd`` and ``max_total_tokens`` of the running turn, and of every turn around it. Does nothing outside a run.
+    A ``Session`` run inside a tool is counted automatically. The limits are checked before the next request or call."""
+    if usd < 0 or tokens < 0:
+        raise ValueError("charge amounts cannot be negative")
+    meter = _meter.get()
+    if meter is not None:
+        meter(tokens, usd)
 
 
 def _records(messages: Sequence[Mapping[str, Any]]) -> list[HistoryRecord]:
@@ -179,6 +203,7 @@ class Session:
         if len(self._handlers) != len(self._definitions):
             raise ValueError("Tool names must be unique within a session")
         self._cacheable = frozenset(t.name for t in tools if t.cacheable)
+        self._deadlines = {t.name: t.deadline_s for t in tools if t.deadline_s is not None}
         denied = sorted(t.name for t in tools if t.effects & policy.deny)
         if denied:
             raise ValueError("The policy denies the effects of these tools: " + ", ".join(denied))
@@ -238,7 +263,8 @@ class Session:
             refusal = await self._refusal(name, arguments, unavailable)
             emit("tool_start", name=name, arguments=dict(arguments))
             if refusal is None:
-                output = await invoke_tool_handler(registry.call, name, dict(arguments))
+                with outcomes.deadline_scope(self._deadlines.get(name), detached=True):
+                    output = await invoke_tool_handler(registry.call, name, dict(arguments))
             else:
                 output = json.dumps({"error": refusal, "executed": False})
             emit("tool_end", name=name, output=output)
@@ -311,9 +337,19 @@ class Session:
         spent = {"tokens": 0, "usd": 0.0, "input": 0}
         self._last_request_tokens = 0
 
+        outer_meter = _meter.get()
+        lock = threading.Lock()  # a sync tool may charge from a worker thread
+
+        def count(tokens: int, usd: float) -> None:
+            with lock:
+                spent["tokens"] += tokens
+                spent["usd"] += usd
+            if outer_meter is not None:
+                outer_meter(tokens, usd)
+
         async def on_usage(usage: Mapping[str, Any]) -> None:
-            spent["tokens"] += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
-            spent["usd"] += self._pricer.estimate_usage_cost(usage, model_name="session")
+            count(int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0),
+                  self._pricer.estimate_usage_cost(usage, model_name="session"))
             self._last_request_tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
             spent["input"] = int(usage.get("input_tokens") or 0)
             emit("usage", **dict(usage))
@@ -341,9 +377,11 @@ class Session:
         emit("turn_start", messages=len(prior) + 1)
         text: str | None = None
         ended = "the turn ended"
+        meter_token = None
         try:
             unavailable.update(self._unavailable())
             offered = [d for d in self._definitions if d["name"] not in unavailable]
+            meter_token = _meter.set(count)
             with registry.evidence_session(), outcomes.track_context(context_id):
                 text, _ = await self.model.generate_chat(
                     self.system, prompt, settings, context_id, tools=offered, tool_handler=handler,
@@ -355,6 +393,8 @@ class Session:
             exc.added = _turn_messages(prompt, trace, None, asides)  # type: ignore[attr-defined]
             raise
         finally:
+            if meter_token is not None:
+                _meter.reset(meter_token)
             steering.close(ended)  # before the run's terminal event, so a listener hears what was not delivered
         emit("text", text=text)
         return RunResult(text=text, tool_calls=trace, context_id=context_id), _turn_messages(prompt, trace, text, asides)
