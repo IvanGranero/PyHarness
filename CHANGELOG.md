@@ -12,6 +12,8 @@ compatible where possible, but carry no stable-version guarantee yet.
 - `Policy`: tool-call, output, deadline, token and USD limits; `ask_for` and `deny` by tool effect.
 - `LoopHooks` (answer validation, finish notice) and steering of a running turn (`AgentRun.steer`).
 - `Session(..., unavailable=...)` offers only the tools that apply right now.
+- `AgentRun.finish(notice=None)` ends tool use and asks for the final answer from the results so far; `LoopHooks.finish_notice`
+  may be a function of the reason (`tool_calls`, `output`, `deadline`, `budget`, `context`, `finish`).
 - `LLMClient` for Chat Completions, Responses and Anthropic Messages / Vertex endpoints; `load_catalog` for `models.json`
   (see `models.example.json`).
 - `pyharness.access.Access`: allow / ask / deny rules and an `ask` callback for the workspace tools.

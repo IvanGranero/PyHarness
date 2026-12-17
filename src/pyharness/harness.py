@@ -290,6 +290,11 @@ class Session:
 
         steering.listener = keep_steering
         hooks = replace(self.hooks or LoopHooks(), steering=steering)
+        stopped = {"why": ""}  # which of this session's own limits made ``may_dispatch`` refuse
+        if callable(hooks.finish_notice):
+            notice_for = hooks.finish_notice
+            hooks = replace(hooks, finish_notice=lambda reason: notice_for(
+                stopped["why"] if reason == "output" and stopped["why"] else reason))
         if hooks.validate_answer is not None:
             validate = hooks.validate_answer
 
@@ -316,14 +321,17 @@ class Session:
         def may_dispatch() -> bool:
             """The tool-output budget, the context window, and the token and USD budgets. Checked before every request and tool call."""
             if not registry.can_dispatch():
+                stopped["why"] = "output"
                 return False
             policy = self.policy
             if policy.context_window is not None and spent["input"] >= policy.context_window * policy.context_fraction:
                 outcomes.note_degradation("context_finalize")
+                stopped["why"] = "context"
                 return False
             if ((policy.max_total_tokens is not None and spent["tokens"] >= policy.max_total_tokens)
                     or (policy.max_usd is not None and spent["usd"] >= policy.max_usd)):
                 outcomes.note_degradation("budget_finalize")
+                stopped["why"] = "budget"
                 return False
             return True
 

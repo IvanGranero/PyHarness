@@ -1,0 +1,184 @@
+"""``AgentRun.finish``: the host ends the tool use and gets the final answer from what was found, and a ``finish_notice``
+function is told why the loop ended."""
+
+import asyncio
+import json
+import unittest
+
+from pyharness import LoopHooks, Policy, Session, Tool
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
+from pyharness.tool_loop import FINISH_NOTICE, Steering, run_tool_loop
+from pyharness.usage import TokenPricing
+
+SCHEMA = {"type": "object", "properties": {}, "required": []}
+
+
+def call(*numbers):
+    return ScriptedReply(calls=[ScriptedCall(f"c{n}", "look", {}) for n in numbers])
+
+
+def last_user(model, index):
+    return model.requests[index]["messages"][-1]["content"]
+
+
+class Finish(unittest.IsolatedAsyncioTestCase):
+    async def start(self, steps, *, policy=Policy(max_tool_calls=10), hooks=None, pricing=None, on_look=None):
+        """A session whose ``look`` tool runs ``on_look(run)`` while the turn is running."""
+        seen, holder = [], {}
+
+        def look():
+            seen.append(1)
+            if on_look:
+                on_look(holder["run"])
+            return json.dumps({"ok": True})
+
+        model = ScriptedModel(steps)
+        session = Session(model, [Tool("look", "Look.", SCHEMA, look)], policy, hooks=hooks, pricing=pricing)
+        holder["run"] = session.run("go")
+        return holder["run"], model, seen
+
+    async def test_finish_during_a_tool_asks_for_the_answer_without_tools(self):
+        run, model, seen = await self.start([call(1), call(2), "should not be asked"],
+                                            on_look=lambda run: run.finish())
+        # The second reply is a tool call the loop never asks for: after the first round it makes the final request.
+        model.steps[1] = "Found so far: one look."
+        result = await run
+        self.assertEqual(result.text, "Found so far: one look.")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(model.requests[1]["tools"], [])
+        self.assertEqual(last_user(model, 1), FINISH_NOTICE)
+
+    async def test_the_notice_given_to_finish_is_sent_as_written(self):
+        run, model, _ = await self.start([call(1), "report"], on_look=lambda run: run.finish("Write the report: {x}"))
+        self.assertEqual((await run).text, "report")
+        self.assertEqual(last_user(model, 1), "Write the report: {x}")
+
+    async def test_calls_after_the_first_of_a_batch_are_skipped(self):
+        run, model, seen = await self.start([call(1, 2, 3), "report"], on_look=lambda run: run.finish())
+        result = await run
+        self.assertEqual((result.text, len(seen)), ("report", 1))
+        self.assertEqual([a["executed"] for a in result.tool_calls], [True, False, False])
+
+    async def test_finish_before_any_request_answers_without_tools(self):
+        run, model, seen = await self.start(["nothing was looked at"])
+        run.finish()
+        self.assertEqual((await run).text, "nothing was looked at")
+        self.assertEqual((seen, model.requests[0]["tools"]), ([], []))
+
+    async def test_finish_after_the_turn_ended_is_refused(self):
+        run, _, _ = await self.start(["done"])
+        await run
+        self.assertFalse(run.finish())
+
+    async def test_first_request_counts_and_the_event_is_reported(self):
+        run, model, _ = await self.start([call(1), "report"],
+                                         on_look=lambda run: (run.finish("first"), run.finish("second")))
+        kinds = [event.kind async for event in run]
+        self.assertEqual(last_user(model, 1), "first")
+        self.assertEqual(kinds.count("finish_requested"), 1)
+        self.assertEqual(kinds[-1], "done")
+
+    async def test_cancel_still_cancels(self):
+        run, _, _ = await self.start([call(1), "unused"], on_look=lambda run: run.cancel())
+        with self.assertRaises(asyncio.CancelledError):
+            await run
+
+    async def test_a_run_without_steering_cannot_be_finished(self):
+        from pyharness.events import AgentRun
+
+        async def nothing():
+            return 1
+
+        run = AgentRun(nothing)
+        with self.assertRaises(RuntimeError):
+            run.finish()
+        await run
+
+
+class Reasons(unittest.IsolatedAsyncioTestCase):
+    """A ``finish_notice`` function is called with why the loop ended."""
+
+    async def ended_by(self, steps, policy, *, on_look=None, pricing=None):
+        reasons = []
+        hooks = LoopHooks(finish_notice=lambda reason: reasons.append(reason) or f"reason={reason}")
+        holder = {}
+
+        def look():
+            if on_look:
+                on_look(holder["run"])
+            return "x" * 300
+
+        model = ScriptedModel(steps)
+        session = Session(model, [Tool("look", "Look.", SCHEMA, look)], policy, hooks=hooks, pricing=pricing)
+        holder["run"] = session.run("go")
+        await holder["run"]
+        return reasons, model
+
+    async def test_tool_calls(self):
+        reasons, model = await self.ended_by([call(1), "report"], Policy(max_tool_calls=1))
+        self.assertEqual((reasons, last_user(model, 1)), (["tool_calls"], "reason=tool_calls"))
+
+    async def test_finish(self):
+        reasons, _ = await self.ended_by([call(1), "report"], Policy(max_tool_calls=5), on_look=lambda r: r.finish())
+        self.assertEqual(reasons, ["finish"])
+
+    async def test_output_budget(self):
+        reasons, _ = await self.ended_by([call(1), call(2), "report"],
+                                         Policy(max_tool_calls=5, tool_output_chars=100, conversation_tool_chars=120))
+        self.assertEqual(reasons, ["output"])
+
+    async def test_money_budget(self):
+        usage = {"input_tokens": 1_000_000, "output_tokens": 0}
+        steps = [ScriptedReply(calls=[ScriptedCall("c1", "look", {})], usage=usage), "report"]
+        reasons, _ = await self.ended_by(steps, Policy(max_tool_calls=5, max_usd=0.5), pricing=TokenPricing(input=1.0))
+        self.assertEqual(reasons, ["budget"])
+
+    async def test_context_window(self):
+        usage = {"input_tokens": 900, "output_tokens": 0}
+        steps = [ScriptedReply(calls=[ScriptedCall("c1", "look", {})], usage=usage), "report"]
+        reasons, _ = await self.ended_by(steps, Policy(max_tool_calls=5, context_window=1000))
+        self.assertEqual(reasons, ["context"])
+
+    async def test_a_string_notice_is_unchanged(self):
+        model = ScriptedModel([call(1), "report"])
+        session = Session(model, [Tool("look", "Look.", SCHEMA, lambda: "x")], Policy(max_tool_calls=1),
+                          hooks=LoopHooks(finish_notice="Report now."))
+        await session.run("go")
+        self.assertEqual(last_user(model, 1), "Report now.")
+
+    async def test_a_notice_function_that_fails_falls_back_to_the_built_in_one(self):
+        def broken(reason):
+            raise RuntimeError("no")
+
+        for bad in (broken, lambda reason: 5):
+            model = ScriptedModel([call(1), "report"])
+            session = Session(model, [Tool("look", "Look.", SCHEMA, lambda: "x")], Policy(max_tool_calls=1),
+                              hooks=LoopHooks(finish_notice=bad))
+            with self.assertLogs("pyharness.tool_loop", level="ERROR"):
+                self.assertEqual((await session.run("go")).text, "report")
+            self.assertIn("budget of 1 tool calls", last_user(model, 1))
+
+    async def test_the_loop_alone_passes_finish_to_the_function(self):
+        steering = Steering()
+        steering.request_finish()
+        seen = []
+
+        class Adapter:
+            def append_user(self, message):
+                pass
+
+            append_feedback = append_user
+
+            async def finalize(self, notice):
+                seen.append(notice)
+                return "final", None
+
+        await run_tool_loop(
+            Adapter(), invoke=lambda n, a: None, request_kwargs={}, round_kwargs=lambda e: {},
+            round_effort_rejected=lambda *_: False, max_tool_calls=3, adaptive_budget=None, tool_actions=[],
+            hooks=LoopHooks(steering=steering, finish_notice=lambda reason: reason))
+        self.assertEqual(seen, ["finish"])
+
+
+if __name__ == "__main__":
+    unittest.main()

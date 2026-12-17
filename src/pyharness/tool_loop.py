@@ -37,6 +37,9 @@ TOOL_LIMIT_NOTICE = (
     "Do not call tools. Return your final answer now, using the results already supplied."
 )
 OUTPUT_LIMIT_NOTICE = "The tool-output budget is exhausted. Return the final answer using only the results supplied."
+FINISH_NOTICE = (
+    "The user asked you to stop now. Do not call tools. Return your final answer now, using the results already supplied."
+)
 DEADLINE_NOTICE = "The time limit for this task is reached. Do not call tools. Return your final answer now, using the results already supplied."
 
 # How many replies an adapter may ask to have sent again (``Reply.retry``) in one loop. Adapters bound their own
@@ -80,6 +83,8 @@ class Steering:
         self.listener = listener
         self.messages: list[SteeringMessage] = []
         self.closed = ""  # why no more messages can be delivered
+        self.finish_requested = False  # the host asked the loop to stop calling tools and answer (``request_finish``)
+        self.finish_notice: str | None = None
 
     def put(self, text: str, id: str | None = None) -> SteeringMessage:
         if not text or not text.strip():
@@ -89,6 +94,12 @@ class Steering:
         if self.closed:
             self._settle(message, "undelivered", reason=self.closed)
         return message
+
+    def request_finish(self, notice: str | None = None) -> None:
+        """Ask the loop to stop calling tools and give its final answer from what it has. Calls already running finish
+        first. The first request counts; ``notice`` replaces the instruction sent with the final request."""
+        if not self.finish_requested:
+            self.finish_requested, self.finish_notice = True, notice or None
 
     @property
     def pending(self) -> list[SteeringMessage]:
@@ -133,19 +144,41 @@ class LoopHooks:
     without being validated. If it raises or returns another type, the answer is accepted and the failure is logged and
     reported. Cancellation propagates. The answer of the tool-free request made when a budget ends is not validated.
 
-    ``finish_notice`` replaces the built-in instruction sent when the tool-call budget, the tool-output budget or the
-    wall-clock deadline (``outcomes.set_deadline``) ends. It is sent exactly as written.
+    ``finish_notice`` replaces the built-in instruction sent when the tool-call budget, the tool-output budget, the
+    wall-clock deadline (``outcomes.set_deadline``) or a request to finish (``AgentRun.finish``) ends the loop. It is sent
+    exactly as written. It may be a function of the reason, ``"tool_calls"``, ``"output"``, ``"deadline"`` or
+    ``"finish"`` (a ``Session`` refines ``"output"`` to ``"context"`` or ``"budget"`` when its own limit ended the run),
+    returning the text; if it raises or returns anything but text, the built-in instruction is sent and the failure is
+    logged. Text given to ``AgentRun.finish`` is used instead for ``"finish"``.
 
     ``steering`` carries messages the user sends while the loop runs (see ``Steering``)."""
 
     validate_answer: AnswerValidator | None = None
     max_answer_repairs: int = MAX_ANSWER_REPAIRS
-    finish_notice: str | None = None
+    finish_notice: str | Callable[[str], str] | None = None
     steering: Steering | None = None
 
     def __post_init__(self) -> None:
         if self.max_answer_repairs < 0:
             raise ValueError("max_answer_repairs must be non-negative")
+
+
+def resolve_finish_notice(hooks: "LoopHooks", reason: str, default: str) -> str:
+    """The instruction for the tool-free final request: the host's, for ``reason``, or ``default``."""
+    steering = hooks.steering
+    if reason == "finish" and steering is not None and steering.finish_notice:
+        return steering.finish_notice
+    notice = hooks.finish_notice
+    if callable(notice):
+        try:
+            notice = notice(reason)
+        except Exception:  # noqa: BLE001 - a broken notice must not lose the answer
+            logger.exception("The finish_notice function failed; the built-in notice is used")
+            return default
+        if not isinstance(notice, str):
+            logger.error("finish_notice returned %s, not text; the built-in notice is used", type(notice).__name__)
+            return default
+    return notice or default
 
 
 def is_round_ready(content: Any) -> bool:
@@ -280,6 +313,9 @@ async def run_tool_loop(
     # and forces an early finalize the moment a round repeats prior evidence verbatim.
     budget = AdaptiveToolBudget(max_tool_calls, **adaptive_budget) if adaptive_budget is not None else None
 
+    def finish_requested() -> bool:
+        return steering is not None and steering.finish_requested
+
     def deliver_steering() -> None:
         if steering is not None and steering.pending:
             adapter.append_user(steering.take(turn))
@@ -295,12 +331,18 @@ async def run_tool_loop(
         deliver_steering()
         limit = budget.max_calls if budget is not None else max_tool_calls
         remaining = max(0, limit - calls_used)
+        if finish_requested():
+            outcomes.note_degradation("finish_requested")
+            emit("finish_requested")
+            return await finalize(resolve_finish_notice(hooks, "finish", FINISH_NOTICE))
         if outcomes.deadline_passed():
             outcomes.note_degradation("deadline_finalize")
-            return await finalize(hooks.finish_notice or DEADLINE_NOTICE)
+            return await finalize(resolve_finish_notice(hooks, "deadline", DEADLINE_NOTICE))
         if can_dispatch is not None and (not remaining or not can_dispatch()):
-            notice = hooks.finish_notice or (
-                OUTPUT_LIMIT_NOTICE if remaining else TOOL_LIMIT_NOTICE.format(limit=limit))
+            if remaining:
+                notice = resolve_finish_notice(hooks, "output", OUTPUT_LIMIT_NOTICE)
+            else:
+                notice = resolve_finish_notice(hooks, "tool_calls", TOOL_LIMIT_NOTICE.format(limit=limit))
             return await finalize(notice)
         try:
             response = await adapter.send(
@@ -344,12 +386,12 @@ async def run_tool_loop(
 
         calls = list(reply.calls)
         if can_dispatch is None:
-            runnable = [] if outcomes.deadline_passed() else calls[:remaining]  # skipped calls are answered below
+            runnable = [] if outcomes.deadline_passed() or finish_requested() else calls[:remaining]  # skipped calls are answered below
             outputs = list(await asyncio.gather(*(invoke(call.name, call.arguments) for call in runnable)))
         else:
             outputs = []
             for call in calls[:remaining]:
-                if not can_dispatch() or outcomes.deadline_passed():
+                if not can_dispatch() or outcomes.deadline_passed() or finish_requested():
                     break
                 outputs.append(await invoke(call.name, call.arguments))
         dispatched = len(outputs)
@@ -379,4 +421,4 @@ async def run_tool_loop(
             limit = budget.max_calls
         elif calls_used < max_tool_calls:
             continue
-        return await finalize(hooks.finish_notice or TOOL_LIMIT_NOTICE.format(limit=limit))
+        return await finalize(resolve_finish_notice(hooks, "tool_calls", TOOL_LIMIT_NOTICE.format(limit=limit)))

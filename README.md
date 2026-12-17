@@ -468,7 +468,9 @@ session = Session(client, tools, hooks=hooks)
 ```
 
 A rejected answer is reported as an `answer_rejected` event. Answers are checked only in sessions that have tools.
-`finish_notice` replaces the instruction sent when a limit ends the tool loop.
+`finish_notice` replaces the instruction sent when a limit ends the tool loop. It can also be a function of the reason,
+`lambda reason: ...`, with `"tool_calls"`, `"output"`, `"deadline"`, `"budget"` (`max_total_tokens`, `max_usd`),
+`"context"` (`context_window`) or `"finish"` (below), so that the answer can say what ended the work.
 
 ## Steering a running turn ([examples/05_steering_and_approvals.py](examples/05_steering_and_approvals.py))
 
@@ -482,6 +484,21 @@ print(message.status, message.reason)                       # "delivered", or "u
 The message is added as a user turn before the next model request. Only your application should steer: never pass tool or
 model output to `steer`. It grants nothing; tools, policy and approval are unchanged. From another thread use
 `loop.call_soon_threadsafe(run.steer, text)`.
+
+## Finishing a running turn early
+
+```python
+run = session.send("find the bug")
+...
+run.finish()                      # on the event loop that runs the turn; True if it was taken
+result = await run                # the answer, written from what was found so far
+```
+
+`finish` ends the tool use the way a limit does: calls already running complete, the rest of a batch is skipped, and the
+model is asked, with no tools, for its final answer from the results so far (`finish("Write the report.")` replaces the
+instruction; the first request counts). A `finish_requested` event is reported. It is for a user pressing Stop when a
+partial answer is wanted; `cancel()` still ends the turn with no answer. From another thread use
+`loop.call_soon_threadsafe(run.finish)`.
 
 ## Testing without a model ([examples/offline_testing_with_scripted_model.py](examples/offline_testing_with_scripted_model.py))
 

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # turn_start, text, tool_start, tool_end, tool_unavailable, approval_request, approval, usage, retry, compaction, answer_rejected,
-# answer_validator_error, steering, then one terminal kind.
+# answer_validator_error, steering, finish_requested, then one terminal kind.
 TERMINAL_EVENTS = frozenset({"done", "error", "cancelled"})
 
 
@@ -87,6 +87,18 @@ class AgentRun:
         if self._steering is None:
             raise RuntimeError("This run cannot be steered")
         return self._steering.put(text)
+
+    def finish(self, notice: str | None = None) -> bool:
+        """Ask the running turn to stop calling tools and give its final answer from the results so far (the tool-free
+        request a limit ends with). Calls already running finish first; ``cancel`` is the way to end without an answer.
+        ``notice`` replaces the instruction sent with that request. Returns whether the request was taken (``False``
+        once the turn has ended). Call it on the run's event loop."""
+        if self._steering is None:
+            raise RuntimeError("This run cannot be finished early")
+        if self._task.done() or self._closed:
+            return False
+        self._steering.request_finish(notice)
+        return True
 
     def _finished(self, task: asyncio.Task) -> None:
         if self._steering is not None:
