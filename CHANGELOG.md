@@ -28,6 +28,27 @@ compatible where possible, but carry no stable-version guarantee yet.
 - `pyharness.testing.ScriptedModel` for offline tests.
 - Named prompt tasks and tiers: `pyharness.service`, `pyharness.router`.
 
+### Added
+
+- `grep(patterns=[...])` and `read(ranges=[[first, last], ...])`: several searches or spans in one call, each accounted
+  for. `truncated_by`, `next_offset` and `lines_cut` say what was lost and where to continue.
+- `RunResult.ended_by`, `not_run` and `answer_recovered`; `usage["truncation_recovery"]` from `LLMClient`.
+- Unknown usage: requests that may have been billed but returned no usage are counted (`unknown_calls`), never estimated.
+  `generate_chat(request_unknown_usage_callback=...)`, `execute_task(unknown_usage_callback=...)`, a `usage_unknown`
+  event, `Session.unknown_usage_requests` and `ProviderConnectionError.may_have_been_billed`.
+- Transcripts record tool calls as they happen. A turn cut off by a crash is restored; calls that were running are answered
+  `interrupted` (`Session.interrupted_calls`) and are not run again. `LoopHooks.round_listener`.
+
+### Changed
+
+- `read`'s `truncated` now means a limit cost output. A window that simply ends before the file does, or starts after
+  line 1, is no longer `truncated`: use `next_offset`.
+- A tool call skipped by a limit, deadline or finish request is answered `{"status": "not_run", "executed": false,
+  "reason": ...}` in the conversation (before: left out in a `Session`, `"budget_exhausted"` elsewhere). Its
+  `tool_actions` entry now holds that output and a `reason`. `executed` is unchanged.
+- An adaptive tool budget that ends because calls bring nothing new says so, not that the budget is exhausted.
+- A transcript with tool calls has new record types that earlier versions cannot read.
+
 ### Removed before release
 
 - CodeAct (`tools/codeact.py`, `tools/python_sandbox.py`): an agent runs code with `bash` in the sandbox. `find` and `ls` are

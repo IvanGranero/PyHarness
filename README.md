@@ -187,10 +187,20 @@ result = await session.send("What is my name?")
 
 result.text          # the answer
 result.tool_calls    # each call with name, arguments, output and whether it ran
+result.ended_by      # "answer", or why tool use ended: see Limits
+result.not_run       # calls the model asked for that were skipped: name, arguments, reason
+result.answer_recovered   # not "" when an answer cut off by the output limit was completed with a further request
 session.history      # a copy of the conversation
 ```
 
 One `send` at a time per session. If a turn fails or is cancelled, the finished tool rounds stay in the history.
+
+With a `transcript`, each tool call is written to the file before it runs and its result when it finishes, so a crash does
+not lose the turn. On the next load, finished rounds are back in the history and a call that was still running is answered
+`{"status": "interrupted", "executed": "unknown", ...}` and listed in `session.interrupted_calls`. Nothing is run again:
+check what such a call did before you send the message again. A turn that was cancelled or failed while the process kept
+running is saved as before, with its finished rounds only. PyHarness versions before this feature cannot read a
+transcript that holds turns with tool calls.
 
 **Saving and compacting.**
 
@@ -227,6 +237,7 @@ async with session.run("...") as run:
 | `approval_request`, `approval` | `name`, and `arguments` or `approved` |
 | `tool_unavailable` | `name`, `reason` |
 | `usage` | `input_tokens`, `output_tokens` and details, per model request |
+| `usage_unknown` | `reason`, `error_type`, `attempt`: a request that may have been billed returned no usage |
 | `retry` | `attempt`, `error`, `delay_s` |
 | `steering` | `text`, `status`, `reason` |
 | `answer_rejected`, `answer_validator_error` | `message`, or `error` |
@@ -260,8 +271,15 @@ session = Session(client, tools, policy, pricing=m.pricing)   # max_usd needs th
 
 `max_usd` and `max_total_tokens` also count what a tool spends: sessions it runs, and `pyharness.charge(...)`.
 
-When a limit is reached, no further tool runs and the model is asked for its final answer from what it has. A cut result
-says `truncated`. For limits across runs, see [Durable budgets](#durable-budgets).
+When a limit is reached, no further tool runs and the model is asked for its final answer from what it has. A call it had
+already asked for is answered `{"status": "not_run", "executed": false, "reason": ...}`. `result.ended_by` is `"answer"`,
+`"tool_calls"`, `"stagnation"` (with an adaptive budget: calls stopped returning anything new), `"output"`, `"context"`,
+`"budget"`, `"deadline"` or `"finish"`. A cut result says `truncated`. For limits across runs, see
+[Durable budgets](#durable-budgets).
+
+A request that times out, loses its connection or is cancelled may still be billed by the provider, and returns no usage.
+Nothing is estimated: `max_usd` and `max_total_tokens` do not include it, `session.unknown_usage_requests` counts it and
+a `usage_unknown` event reports it.
 
 ## Approvals
 
@@ -324,6 +342,14 @@ Rules on file names apply to the file tools. A command reads files by itself, so
 | `bash_tool(root)` | `bash` | only without a sandbox |
 
 `read` returns numbered lines and `grep` searches with a Python regular expression; both page through large files.
+`read` takes several spans at once (`ranges=[[10, 20], [300, 340]]`; a span with no room left is reported as `not_read`),
+and `grep` several expressions (`patterns=[...]`): each hit then reads `file:line:[0,2] text`, naming the patterns that
+matched, and `pattern_hits` counts them for this page only.
+
+`truncated` means a limit cost output, and `truncated_by` says which: `result_chars`, `line_chars` or `limit` for `read`;
+`matches`, `chars` or `time` for `grep`, which continues with `after=next_after`. A `read` window that simply ends before
+the file does is not truncated: `next_offset` is where the rest starts. `grep` counts matched lines it shortened in
+`lines_cut`.
 `edit` replaces exact text. Paths are resolved (`..` and symlinks included) and anything outside `root` is refused unless
 your `Access` allows it.
 
@@ -624,6 +650,10 @@ ledger.close()                                     # persists what is pending
 ```
 
 Pass `notifier=callback(breach, run_key)` to `UsageLedger` to hear about soft limits.
+
+Requests of unknown usage (timed out, dropped, cancelled) are counted as `unknown_calls`, apart from `calls`, tokens and
+cost, in the tracker, the report and the rows given to your store; a breach message names them. Add an `unknown_calls`
+column to keep the count across restarts; a store that ignores it works as before.
 
 ## Audit log
 

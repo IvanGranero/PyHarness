@@ -121,6 +121,7 @@ class UsageTotals:
     output_tokens: int = 0
     reasoning_tokens: int = 0
     cost: float = 0.0
+    unknown_calls: int = 0  # requests that returned no usage: not in ``calls``, tokens or cost
 
     @property
     def total_tokens(self) -> int:
@@ -134,12 +135,14 @@ class UsageTotals:
             output_tokens=self.output_tokens + other.output_tokens,
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
             cost=self.cost + other.cost,
+            unknown_calls=self.unknown_calls + other.unknown_calls,
         )
 
     @classmethod
     def from_record(cls, record: UsageRecord) -> "UsageTotals":
         return cls(
-            calls=1,
+            calls=int(record.usage_known),
+            unknown_calls=int(not record.usage_known),
             input_tokens=record.input_tokens,
             cached_tokens=record.cached_tokens,
             output_tokens=record.output_tokens,
@@ -156,6 +159,7 @@ class UsageTotals:
             output_tokens=int(row.get("output_tokens", 0) or 0),
             reasoning_tokens=int(row.get("reasoning_tokens", 0) or 0),
             cost=float(row.get("cost_usd", 0.0) or 0.0),
+            unknown_calls=int(row.get("unknown_calls", 0) or 0),
         )
 
 
@@ -167,6 +171,7 @@ class BudgetBreach:
     limit: float
     used: float
     label: str = ""  # how the window reads in a message; the name when empty
+    unknown_calls: int = 0  # requests in the window that returned no usage, so ``used`` may be low
 
     @property
     def message(self) -> str:
@@ -175,6 +180,8 @@ class BudgetBreach:
             amount = f"${self.used:,.4f} of ${self.limit:,.4f}"
         else:
             amount = f"{int(self.used):,} of {int(self.limit):,} tokens"
+        if self.unknown_calls:
+            amount += f", plus {self.unknown_calls} request(s) of unknown usage"
         if self.level == "hard":
             return f"LLM hard budget reached for {window}: {amount}"
         return f"LLM soft budget reached for {window}: {amount}"
@@ -187,6 +194,7 @@ class BudgetBreach:
             "metric": self.metric,
             "limit": self.limit,
             "used": self.used,
+            "unknown_calls": self.unknown_calls,
             "message": self.message,
         }
 
@@ -461,6 +469,7 @@ class UsageLedger:
                 "output_tokens": totals.output_tokens,
                 "reasoning_tokens": totals.reasoning_tokens,
                 "cost_usd": totals.cost,
+                "unknown_calls": totals.unknown_calls,
                 "first_at": pending.first_at,
                 "last_at": pending.last_at,
             })
@@ -506,8 +515,9 @@ class UsageLedger:
             with self._lock:
                 lost = _sum_rows(self._rows(self._pending))
             logger.error(
-                "LLM usage could not be persisted at shutdown: %d call(s), %d tokens, $%.4f",
+                "LLM usage could not be persisted at shutdown: %d call(s), %d of unknown usage, %d tokens, $%.4f",
                 lost.calls,
+                lost.unknown_calls,
                 lost.total_tokens,
                 lost.cost,
             )
@@ -530,9 +540,9 @@ class UsageLedger:
                 used = totals.cost if metric == "usd" else totals.total_tokens
                 hard, soft = window.limit("hard", metric), window.limit("soft", metric)
                 if hard is not None and used >= hard:
-                    found.append(BudgetBreach("hard", window.name, metric, hard, used, window.title))
+                    found.append(BudgetBreach("hard", window.name, metric, hard, used, window.title, totals.unknown_calls))
                 elif soft is not None and used >= soft:
-                    found.append(BudgetBreach("soft", window.name, metric, soft, used, window.title))
+                    found.append(BudgetBreach("soft", window.name, metric, soft, used, window.title, totals.unknown_calls))
         return found
 
     def _window_totals_locked(self, window: BudgetWindow, run_key: str | None) -> UsageTotals | None:

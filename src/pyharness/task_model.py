@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from pyharness.tool_history import HistoryRecord
 from pyharness.tool_loop import LoopHooks
+from pyharness.usage import optional_argument
 
 
 class TaskExecutor(Protocol):
@@ -56,6 +57,7 @@ class TaskModel:
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
         can_dispatch: Callable[[], bool] | None = None,
+        request_unknown_usage_callback: Callable[..., Any] | None = None,
     ) -> tuple[str, Mapping[str, Any]]:
         kwargs = {**(self.variables() if self.variables is not None else {}), self.message_variable: user_prompt}
         totals = {"input_tokens": 0, "output_tokens": 0, "requests": 0}
@@ -78,5 +80,7 @@ class TaskModel:
         for key, value in (("hooks", hooks), ("can_dispatch", can_dispatch)):
             if value is not None:
                 options[key] = value
+        options.update(optional_argument(self.executor.execute_task, "unknown_usage_callback",
+                                         request_unknown_usage_callback))
         text = await self.executor.execute_task(self.task_name, kwargs, context_id, **options)
         return text, totals

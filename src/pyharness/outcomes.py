@@ -93,6 +93,7 @@ class StageCollector:
         self._models: list[str] = []
         self._tokens = {"in": 0, "out": 0, "cached": 0, "reasoning": 0}
         self._cost: float | None = 0.0
+        self._unknown_requests = 0
         self._failures: list[str] = []
         self._degradations: list[str] = []
         self._finish: list[str] = []
@@ -125,6 +126,7 @@ class StageCollector:
             "tokens_cached": self._tokens["cached"],
             "tokens_reasoning": self._tokens["reasoning"],
             "cost": self._cost,
+            "requests_usage_unknown": self._unknown_requests,  # not in the token counts or cost
             "latency_s": round(self._latency, 3),
             "models": list(self._models),
             "degradations": list(self._degradations),
@@ -229,6 +231,13 @@ def note_usage(usage: Mapping[str, Any], cost: float | None) -> None:
     tokens["cached"] += int((usage.get("input_token_details") or {}).get("cache_read") or 0)
     tokens["reasoning"] += int((usage.get("output_token_details") or {}).get("reasoning") or 0)
     collector._cost = None if cost is None or collector._cost is None else collector._cost + cost
+
+
+def note_unknown_usage() -> None:
+    """One provider request that may have been billed and returned no usage."""
+    collector = current()
+    if collector is not None:
+        collector._unknown_requests += 1
 
 
 def note_audit_call(reference: str) -> None:

@@ -1,5 +1,6 @@
 """In-memory token and cost accounting. The host supplies pricing and how task names group into phases."""
 
+import inspect
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -29,6 +30,9 @@ class UsageSnapshot:
     cost: float = 0.0
     cache_unreported_calls: int = 0  # calls whose provider sent no cache detail: cached_tokens=0 is then unknown
     phases: dict[str, "UsageSnapshot"] = field(default_factory=dict)
+    # Requests the provider may have billed that returned no usage (timeout, dropped connection, cancellation). They are
+    # not in ``calls`` and add no tokens or cost, so the totals above are a lower bound when this is not zero.
+    unknown_calls: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -49,6 +53,7 @@ class UsageRecord:
     reasoning_tokens: int
     cost: float
     at: datetime
+    usage_known: bool = True  # False: the request returned no usage, so the zero counts and cost mean "unknown"
 
     @property
     def total_tokens(self) -> int:
@@ -56,6 +61,18 @@ class UsageRecord:
 
 
 UsageSink = Callable[[UsageRecord], None]
+
+
+def optional_argument(function: Callable[..., Any], name: str, value: Any) -> dict[str, Any]:
+    """``{name: value}`` when ``function`` takes that keyword, so a model or executor written before it keeps working."""
+    if value is None:
+        return {}
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepted = name in parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    return {name: value} if accepted else {}
 
 
 class TokenTracker:
@@ -152,21 +169,39 @@ class TokenTracker:
                     cache_unreported,
                 )
 
+        self._send(UsageRecord(
+            task_name=task_name,
+            phase=phase,
+            tier=tier or "",
+            model=model_name or self.model_name,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cost=cost,
+            at=datetime.now(timezone.utc),
+        ))
+
+    def add_unknown_usage(
+        self, task_name: str | None = None, model_name: str | None = None, tier: str | None = None,
+    ) -> None:
+        """Count one request that may have been billed and returned no usage. No tokens or cost are estimated."""
+        phase = self.phase_for_task(task_name)
+        with self.lock:
+            self._total.unknown_calls += 1
+            if phase:
+                self._by_phase.setdefault(phase, UsageSnapshot()).unknown_calls += 1
+        self._send(UsageRecord(
+            task_name=task_name, phase=phase, tier=tier or "", model=model_name or self.model_name, input_tokens=0,
+            output_tokens=0, cached_tokens=0, reasoning_tokens=0, cost=0.0, at=datetime.now(timezone.utc),
+            usage_known=False,
+        ))
+
+    def _send(self, record: UsageRecord) -> None:
         sink = self._sink
         if sink is not None:
             try:
-                sink(UsageRecord(
-                    task_name=task_name,
-                    phase=phase,
-                    tier=tier or "",
-                    model=model_name or self.model_name,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cached_tokens=cached_tokens,
-                    reasoning_tokens=reasoning_tokens,
-                    cost=cost,
-                    at=datetime.now(timezone.utc),
-                ))
+                sink(record)
             except Exception:
                 logger.exception("LLM usage sink failed; session totals are unaffected")
 
@@ -198,6 +233,7 @@ class TokenTracker:
                 reasoning_tokens=self._total.reasoning_tokens,
                 cost=self._total.cost,
                 cache_unreported_calls=self._total.cache_unreported_calls,
+                unknown_calls=self._total.unknown_calls,
                 phases={phase: self._copy_snapshot(snapshot) for phase, snapshot in self._by_phase.items()},
             )
 
@@ -214,6 +250,7 @@ class TokenTracker:
             reasoning_tokens=snapshot.reasoning_tokens,
             cost=snapshot.cost,
             cache_unreported_calls=snapshot.cache_unreported_calls,
+            unknown_calls=snapshot.unknown_calls,
         )
 
     def estimate_usage_cost(
@@ -231,6 +268,9 @@ class TokenTracker:
             " LLM TOKEN USAGE & COST SUMMARY\n"
             f"{'=' * 60}\n"
             f"  Total API Calls   : {snapshot.calls}\n"
+            + (f"  Unknown Usage     : {snapshot.unknown_calls} request(s); the totals below do not include them\n"
+               if snapshot.unknown_calls else "")
+            +
             f"  Input Tokens      : {snapshot.input_tokens:,}\n"
             f"  Cached Input      : {snapshot.cached_tokens:,}"
             + (f" (provider reported no cache detail for {snapshot.cache_unreported_calls} of {snapshot.calls} calls)"

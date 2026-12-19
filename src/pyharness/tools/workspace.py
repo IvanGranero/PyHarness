@@ -18,7 +18,8 @@ sandbox (Windows, macOS) a command can reach anything the operating-system user 
 PowerShell; the ``PYHARNESS_SHELL`` environment variable or the ``shell`` argument overrides it.
 
 Files that are not UTF-8 are read as Latin-1, which keeps every byte. Every result is size-capped and says
-``truncated``; a ``grep`` that stops early also says where to continue (``next_after``).
+``truncated`` when a limit cost output, with the limit in ``truncated_by``; ``next_offset`` (``read``) and ``next_after``
+(``grep``) say where to continue. ``read`` takes several line ``ranges`` and ``grep`` several ``patterns`` in one call.
 """
 
 from __future__ import annotations
@@ -52,6 +53,9 @@ MAX_READ_LINES = 2000
 MAX_LINE_CHARS = 2000
 MAX_RESULT_CHARS = 16000  # leaves room for JSON escaping under the default per-result limit
 MAX_MATCHES = 200
+MAX_MATCH_CHARS = 300  # of a matched line
+MAX_PATTERNS = 20
+MAX_RANGES = 20
 MAX_EDIT_BYTES = 10 * 1024 * 1024
 READ_CHUNK_BYTES = 1024 * 1024
 GREP_TIME_S = 30
@@ -186,8 +190,10 @@ def _walk_key(name: str) -> list[tuple[int, str]]:
     return [(1, directory) for directory in directories] + [(0, filename)]
 
 
-def _search(workspace: Workspace, expression: re.Pattern[str], start: Path, glob: str, after: str,
-            stop: threading.Event) -> dict[str, Any]:
+def _search(workspace: Workspace, expressions: Sequence[re.Pattern[str]], start: Path, glob: str, after: str,
+            stop: threading.Event, labelled: bool) -> dict[str, Any]:
+    """The matching lines. With ``labelled`` each hit says which of ``expressions`` matched it and the result counts
+    the hits of every one."""
     resume_file, resume_line = "", 0
     if after:
         resume_file, separator, number = after.rpartition(":")
@@ -196,15 +202,23 @@ def _search(workspace: Workspace, expression: re.Pattern[str], start: Path, glob
         resume_line = int(number)
     deadline = time.monotonic() + GREP_TIME_S
     matches: list[str] = []
-    used = skipped = refused = 0
+    hits = [0] * len(expressions)
+    used = skipped = refused = cut = 0
     searched = False  # something new was searched, so stopping now still makes progress
 
     def result(**more: Any) -> dict[str, Any]:
-        counts = {"skipped_files": skipped, **({"refused_files": refused} if refused else {})}
+        counts = {"skipped_files": skipped, **({"refused_files": refused} if refused else {}),
+                  **({"lines_cut": cut} if cut else {})}
+        if labelled:
+            counts["pattern_hits"] = [{"pattern": expression.pattern[:MAX_MATCH_CHARS], "hits_this_page": count}
+                                      for expression, count in zip(expressions, hits)]
+            if more["truncated"]:
+                counts["pattern_hits_note"] = ("Counts cover this page only; zero does not mean the pattern has no "
+                                               "matches.")
         return {"matches": matches, **counts, **more}
 
-    def partial(name: str, done: int) -> dict[str, Any]:
-        return result(truncated=True, next_after=f"{name}:{done}")
+    def partial(name: str, done: int, reason: str) -> dict[str, Any]:
+        return result(truncated=True, truncated_by=[reason], next_after=f"{name}:{done}")
 
     for file, resolved in workspace.files(start):
         name = workspace.relative(file)
@@ -223,74 +237,157 @@ def _search(workspace: Workspace, expression: re.Pattern[str], start: Path, glob
         try:
             for block in _line_blocks(file):
                 if searched and (stop.is_set() or time.monotonic() > deadline):
-                    return partial(name, max(number, done))
+                    return partial(name, max(number, done), "time")
                 for line in block:
                     number += 1
-                    if number <= done or not expression.search(line):
+                    if number <= done:
                         continue
-                    match = f"{name}:{number}:{line[:300]}"
+                    found = [index for index, expression in enumerate(expressions) if expression.search(line)]
+                    if not found:
+                        continue
+                    label = f"[{','.join(map(str, found))}] " if labelled else ""
+                    match = f"{name}:{number}:{label}{line[:MAX_MATCH_CHARS]}"
                     if len(matches) >= MAX_MATCHES or used + len(match) > MAX_RESULT_CHARS:
-                        return partial(name, number - 1)
+                        return partial(name, number - 1, "matches" if len(matches) >= MAX_MATCHES else "chars")
                     matches.append(match)
                     used += len(match) + 1
+                    cut += len(line) > MAX_MATCH_CHARS
+                    for index in found:
+                        hits[index] += 1
                 searched = searched or number > done
         except (OSError, ValueError):
             skipped += 1
     return result(truncated=False)
 
 
+def _read_windows(target: Path, windows: Sequence[tuple[int, int]]) -> tuple[int, list[list[tuple[str, bool]]]]:
+    """``(lines in the file, per window its numbered lines up to the result cap, each with whether it was cut)``."""
+    found: list[list[tuple[str, bool]]] = [[] for _ in windows]
+    sizes = [0] * len(windows)
+    total = 0
+    for block in _line_blocks(target):
+        for line in block:
+            total += 1
+            for index, (first, last) in enumerate(windows):
+                if first <= total <= last and sizes[index] <= MAX_RESULT_CHARS:
+                    text = f"{total}\t{line[:MAX_LINE_CHARS]}"
+                    found[index].append((text, len(line) > MAX_LINE_CHARS))
+                    sizes[index] += len(text) + 1
+    return total, found
+
+
+def _window_result(first: int, last: int, lines: Sequence[tuple[str, bool]], total: int, clamped: bool,
+                   used: int) -> tuple[dict[str, Any], int]:
+    """One window of a file within what is left of the result cap, ``used`` characters being taken already.
+    ``truncated`` means a limit cost part of the window; a window that simply ends before the file does only has
+    ``next_offset``."""
+    shown: list[str] = []
+    cut = False
+    for text, was_cut in lines:
+        if used and used + len(text) > MAX_RESULT_CHARS:
+            break
+        shown.append(text)
+        cut = cut or was_cut
+        used += len(text) + 1
+    end = first - 1 + len(shown)
+    reasons = [reason for reason, lost in (("result_chars", end < min(last, total)), ("line_chars", cut),
+                                           ("limit", clamped and total > last)) if lost]
+    window: dict[str, Any] = {"content": "\n".join(shown), "first_line": first, "last_line": end,
+                              "truncated": bool(reasons)}
+    if reasons:
+        window["truncated_by"] = reasons
+    if end < total:
+        window["next_offset"] = end + 1
+    return window, used
+
+
+def _check_ranges(ranges: Any) -> list[tuple[int, int]]:
+    if not isinstance(ranges, (list, tuple)) or not 1 <= len(ranges) <= MAX_RANGES:
+        raise ValueError(f"ranges must be a list of 1 to {MAX_RANGES} [first, last] line pairs")
+    for pair in ranges:
+        if not (isinstance(pair, (list, tuple)) and len(pair) == 2 and all(type(number) is int for number in pair)
+                and 1 <= pair[0] <= pair[1]):
+            raise ValueError(f"ranges: {pair!r} is not a [first, last] pair with 1 <= first <= last")
+    return [(first, last) for first, last in ranges]
+
+
 def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> list[Tool]:
     """``read`` and ``grep`` for an agent that must search files without running commands."""
     workspace = Workspace(root, access)
 
-    def read_lines(target: Path, path: str, offset: int, limit: int) -> dict[str, Any]:
-        start = max(1, offset)
-        last_wanted = start - 1 + max(1, min(limit, MAX_READ_LINES))
-        shown: list[str] = []
-        used = total = 0
-        cut_line = full = False
-        for block in _line_blocks(target):
-            for line in block:
-                total += 1
-                if full or not start <= total <= last_wanted:
-                    continue
-                text = f"{total}\t{line[:MAX_LINE_CHARS]}"
-                if used + len(text) > MAX_RESULT_CHARS and shown:
-                    full = True
-                    continue
-                cut_line = cut_line or len(line) > MAX_LINE_CHARS
-                shown.append(text)
-                used += len(text) + 1
-        end = start - 1 + len(shown)
-        return {"path": path, "content": "\n".join(shown), "first_line": start, "last_line": end,
-                "total_lines": total, "truncated": cut_line or end < total or start > 1}
+    def read_lines(target: Path, path: str, offset: int, limit: int | None) -> dict[str, Any]:
+        first = max(1, offset)
+        count = MAX_READ_LINES if limit is None else max(1, min(limit, MAX_READ_LINES))
+        clamped = limit is None or limit > MAX_READ_LINES  # more was asked for than one call gives
+        total, (lines,) = _read_windows(target, [(first, first + count - 1)])
+        window, _ = _window_result(first, first + count - 1, lines, total, clamped, 0)
+        return {"path": path, "total_lines": total, **window}
 
-    async def read(path: str, offset: int = 1, limit: int = MAX_READ_LINES) -> dict[str, Any]:
+    def read_ranges(target: Path, path: str, ranges: list[tuple[int, int]]) -> dict[str, Any]:
+        windows = [(first, min(last, first + MAX_READ_LINES - 1)) for first, last in ranges]
+        total, found = _read_windows(target, windows)
+        results: list[dict[str, Any]] = []
+        used = 0
+        for (first, last), (_, asked), lines in zip(windows, ranges, found):
+            window, used = _window_result(first, last, lines, total, asked > last, used)
+            requested = [first, asked]
+            if lines and not window["content"]:
+                window = {"status": "not_read", "truncated": True, "truncated_by": ["result_chars"],
+                          "next_offset": first}
+            results.append({"requested": requested, **window})
+        return {"path": path, "total_lines": total, "ranges": results,
+                "truncated": any(result["truncated"] for result in results)}
+
+    async def read(path: str, offset: int = 1, limit: int | None = None,
+                   ranges: list[list[int]] | None = None) -> dict[str, Any]:
+        windows = None
+        if ranges is not None:
+            if offset != 1 or limit is not None:
+                raise ValueError("Give either ranges or offset and limit, not both")
+            windows = _check_ranges(ranges)
         target = await workspace.authorize(path, "read")
+        if windows is not None:
+            return await asyncio.to_thread(read_ranges, target, path, windows)
         return await asyncio.to_thread(read_lines, target, path, offset, limit)
 
-    async def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = False,
-                   after: str = "") -> dict[str, Any]:
-        expression = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+    async def grep(pattern: str | None = None, path: str = ".", glob: str = "", ignore_case: bool = False,
+                   after: str = "", patterns: list[str] | None = None) -> dict[str, Any]:
+        labelled = bool(patterns)
+        if labelled and (pattern or not isinstance(patterns, (list, tuple)) or len(patterns) > MAX_PATTERNS
+                         or not all(isinstance(item, str) and item for item in patterns)):
+            raise ValueError(f"patterns must be a list of 1 to {MAX_PATTERNS} expressions, given without pattern")
+        if not labelled and pattern is None:
+            raise ValueError("Give pattern or patterns")
+        flags = re.IGNORECASE if ignore_case else 0
+        expressions = [re.compile(item, flags) for item in (patterns if labelled else [pattern])]
         start = await workspace.authorize(path, "read")
         if not start.exists():
             raise FileNotFoundError(path)
         stop = threading.Event()
         try:
-            return await asyncio.to_thread(_search, workspace, expression, start, glob, after, stop)
+            return await asyncio.to_thread(_search, workspace, expressions, start, glob, after, stop, labelled)
         finally:
             stop.set()  # a cancelled call must not leave the thread searching
 
+    pair = {"type": "array", "items": {"type": "integer"}}
     return [
-        Tool("read", "Read a text file in the workspace as numbered lines.",
+        Tool("read", "Read a text file in the workspace as numbered lines. ranges reads several spans at once. "
+                     "truncated means a limit cost output; next_offset is where the rest of the file starts.",
              _schema(["path"], path=_string("File path relative to the workspace"),
                      offset=_integer("First line to read, starting at 1"),
-                     limit=_integer(f"Number of lines, at most {MAX_READ_LINES}")), read),
-        Tool("grep", "Search file contents with a Python regular expression. A truncated result with next_after has not "
-                     "searched everything: call again with after set to it.",
-             _schema(["pattern"], pattern=_string("Regular expression"), path=_string("File or directory"),
+                     limit=_integer(f"Number of lines, at most {MAX_READ_LINES}"),
+                     ranges={"type": "array", "items": pair,
+                             "description": f"Up to {MAX_RANGES} [first, last] line pairs, instead of offset and limit"}),
+             read),
+        Tool("grep", "Search file contents with a Python regular expression (pattern), or several in one call "
+                     "(patterns): each hit then reads file:line:[i] text, i being the positions in patterns that "
+                     "matched. A truncated result with next_after has not searched everything: call again with after "
+                     "set to it.",
+             _schema([], pattern=_string("Regular expression"), path=_string("File or directory"),
                      glob=_string("Only files whose name or path matches, such as *.py"),
-                     ignore_case={"type": "boolean"}, after=_string("next_after of the previous call")), grep),
+                     ignore_case={"type": "boolean"}, after=_string("next_after of the previous call"),
+                     patterns={"type": "array", "items": {"type": "string"},
+                               "description": f"Up to {MAX_PATTERNS} expressions, instead of pattern"}), grep),
     ]
 
 

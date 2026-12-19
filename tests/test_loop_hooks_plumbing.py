@@ -12,7 +12,7 @@ from pyharness import LoopHooks, Session, Tool
 from pyharness.context import split_for_compaction
 from pyharness.prompts import PromptCatalog
 from pyharness.providers.client import LLMClient
-from pyharness.testing import ScriptedModel
+from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
 from pyharness.router import TieredLLMService
 from pyharness.runtime import AgentRuntime
 from pyharness.service import LLMService
@@ -165,6 +165,38 @@ class SessionHooks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen[name], [f"{name} bad", f"{name} good"])
             self.assertEqual([m["content"] for m in session.history],
                              ["go", f"{name} bad", f"fix {name}", f"{name} good"])
+
+
+class ArgumentAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_string_arguments_reach_the_handler_as_text(self):
+        seen = []
+        sent = ["{'a': 1}", "None", "[1, 2]", '{"b": 2}']
+        calls = [ScriptedCall(str(n), "echo", {"value": value}) for n, value in enumerate(sent)]
+        schema = {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}
+        session = Session(ScriptedModel([ScriptedReply(calls=calls), "done"]),
+                          [Tool("echo", "Echo.", schema, lambda value: seen.append(value) or "ok")])
+        await session.run("go")
+        self.assertEqual(sorted(seen), sorted(sent))
+
+    async def recovered(self, first_reason):
+        replies = [("Half an ", first_reason), ("answer.", "stop")]
+
+        def handle(request):
+            text, reason = replies.pop(0)
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}, "finish_reason": reason}]})
+
+        client = LLMClient(api_key="k", model_name="m", deployment="", base_url="http://example.invalid",
+                           transport=httpx.MockTransport(handle))
+        try:
+            return await Session(client, []).run("go")
+        finally:
+            await client.aclose()
+
+    async def test_an_answer_completed_after_truncation_is_marked_for_the_host(self):
+        result = await self.recovered("length")
+        self.assertEqual((result.text, result.answer_recovered), ("Half an answer.", "output_continued"))
+        result = await self.recovered("stop")
+        self.assertEqual((result.text, result.answer_recovered), ("Half an ", ""))
 
 
 if __name__ == "__main__":

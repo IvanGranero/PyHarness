@@ -80,6 +80,115 @@ class SearchTests(Directories):
         self.assertEqual(path.read_bytes(), b"/* Gr\xf6\xdfe */\r\nlong size;\r\n")
 
 
+class SeveralTests(Directories):
+    """Several patterns or line ranges in one call, and what ``truncated`` means."""
+
+    def tools(self):
+        return handlers(workspace_read_tools(self.root))
+
+    async def test_each_hit_names_its_patterns_and_one_pattern_output_is_unchanged(self):
+        (self.root / "a.txt").write_text("alpha\nbeta\nalpha beta\nnone\n")
+        grep = self.tools()["grep"]
+        result = await grep(patterns=["alpha", "beta", "gamma"])
+        self.assertEqual(result["matches"], ["a.txt:1:[0] alpha", "a.txt:2:[1] beta", "a.txt:3:[0,1] alpha beta"])
+        self.assertEqual([hit["hits_this_page"] for hit in result["pattern_hits"]], [2, 2, 0])
+        self.assertNotIn("pattern_hits_note", result)  # the whole search: a zero is a real zero
+        single = await grep("alpha")
+        self.assertEqual(single["matches"], ["a.txt:1:alpha", "a.txt:3:alpha beta"])
+        self.assertEqual(sorted(single), ["matches", "skipped_files", "truncated"])
+
+    async def test_pages_of_several_patterns_cover_every_hit_once(self):
+        for name in ("b.txt", "a/c.txt"):
+            (self.root / name).parent.mkdir(exist_ok=True)
+            (self.root / name).write_text("".join(f"one {n}\ntwo {n}\nboth one two {n}\nmiss\n" for n in range(4)))
+        grep = self.tools()["grep"]
+        whole = (await grep(patterns=["one", "two"]))["matches"]
+        self.assertEqual(len(whole), 24)
+        for name, limit, reason in (("MAX_MATCHES", 5, "matches"), ("MAX_RESULT_CHARS", 60, "chars")):
+            with mock.patch.object(workspace, name, limit):
+                found, after = [], ""
+                while True:
+                    page = await grep(patterns=["one", "two"], after=after)
+                    found += page["matches"]
+                    if not page["truncated"]:
+                        break
+                    self.assertEqual(page["truncated_by"], [reason])
+                    self.assertIn("this page only", page["pattern_hits_note"])
+                    after = page["next_after"]
+            self.assertEqual(found, whole, name)
+
+    async def test_a_cut_line_is_counted(self):
+        (self.root / "a.txt").write_text("x" * 400 + "\nx\n")
+        self.assertEqual((await self.tools()["grep"]("x"))["lines_cut"], 1)
+
+    async def test_pattern_arguments_are_checked(self):
+        grep = self.tools()["grep"]
+        for arguments in ({}, {"pattern": "a", "patterns": ["b"]}, {"patterns": [""]}, {"patterns": "ab"},
+                          {"patterns": ["a"] * 21}):
+            with self.assertRaises(ValueError, msg=arguments):
+                await grep(**arguments)
+
+    async def test_a_window_that_ends_is_not_truncated(self):
+        (self.root / "a.txt").write_text("".join(f"{n}\n" for n in range(1, 101)))
+        read = self.tools()["read"]
+        tail = await read("a.txt", offset=50)
+        self.assertEqual((tail["truncated"], tail["last_line"]), (False, 100))
+        self.assertNotIn("next_offset", tail)
+        early = await read("a.txt", limit=10)
+        self.assertEqual((early["truncated"], early["next_offset"]), (False, 11))
+        self.assertNotIn("truncated_by", early)
+
+    async def test_truncated_says_which_limit_cost_output(self):
+        (self.root / "a.txt").write_text("".join(f"{n}\n" for n in range(1, 101)))
+        (self.root / "long.txt").write_text("y" * 3000 + "\n")
+        read = self.tools()["read"]
+        with mock.patch.object(workspace, "MAX_RESULT_CHARS", 30):
+            capped = await read("a.txt")
+        self.assertEqual((capped["truncated"], capped["truncated_by"]), (True, ["result_chars"]))
+        self.assertEqual(capped["next_offset"], capped["last_line"] + 1)
+        with mock.patch.object(workspace, "MAX_READ_LINES", 20):
+            for arguments in ({}, {"limit": 50}):
+                limited = await read("a.txt", **arguments)
+                self.assertEqual((limited["truncated_by"], limited["next_offset"]), (["limit"], 21), arguments)
+            self.assertFalse((await read("a.txt", limit=20))["truncated"])
+        self.assertEqual((await read("long.txt"))["truncated_by"], ["line_chars"])
+
+    async def test_several_ranges_are_all_accounted_for(self):
+        (self.root / "a.txt").write_text("".join(f"line {n}\n" for n in range(1, 101)))
+        read = self.tools()["read"]
+        result = await read("a.txt", ranges=[[90, 95], [2, 3], [99, 200], [500, 600]])
+        first, second, past, beyond = result["ranges"]
+        self.assertEqual(second["content"], "2\tline 2\n3\tline 3")
+        self.assertEqual((first["first_line"], first["last_line"], past["last_line"]), (90, 95, 100))
+        self.assertEqual((beyond["content"], result["truncated"]), ("", False))
+        with mock.patch.object(workspace, "MAX_RESULT_CHARS", 40):
+            capped = await read("a.txt", ranges=[[10, 20], [30, 31], [1, 1]])
+        self.assertTrue(capped["truncated"])
+        self.assertEqual([window["requested"] for window in capped["ranges"]], [[10, 20], [30, 31], [1, 1]])
+        self.assertEqual(capped["ranges"][0]["truncated_by"], ["result_chars"])
+        self.assertEqual([window.get("status") for window in capped["ranges"][1:]], ["not_read", "not_read"])
+        self.assertEqual(capped["ranges"][1]["next_offset"], 30)
+
+    async def test_range_arguments_are_checked(self):
+        (self.root / "a.txt").write_text("a\n")
+        read = self.tools()["read"]
+        for arguments in ({"ranges": []}, {"ranges": [[0, 1]]}, {"ranges": [[2, 1]]}, {"ranges": [[1]]},
+                          {"ranges": [["1", "2"]]}, {"ranges": [[1, 1]], "limit": 1},
+                          {"ranges": [[1, 1]], "offset": 2}):
+            with self.assertRaises(ValueError, msg=arguments):
+                await read("a.txt", **arguments)
+
+    async def test_a_session_accepts_the_new_parameters(self):
+        (self.root / "a.txt").write_text("alpha\nbeta\n")
+        model = ScriptedModel([ScriptedReply(calls=[
+            ScriptedCall("1", "grep", {"patterns": ["alpha", "beta"]}),
+            ScriptedCall("2", "read", {"path": "a.txt", "ranges": [[2, 2]]})]), "done"])
+        result = await Session(model, workspace_read_tools(self.root)).run("go")
+        first, second = (json.loads(call["output"]) for call in result.tool_calls)
+        self.assertEqual(len(first["matches"]), 2)
+        self.assertEqual(second["ranges"][0]["content"], "2\tbeta")
+
+
 class EffectTests(Directories):
     def test_write_tools_build_and_need_approval(self):
         tools = {tool.name: tool for tool in workspace_write_tools(self.root)}

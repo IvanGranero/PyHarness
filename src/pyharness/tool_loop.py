@@ -40,6 +40,10 @@ OUTPUT_LIMIT_NOTICE = "The tool-output budget is exhausted. Return the final ans
 FINISH_NOTICE = (
     "The user asked you to stop now. Do not call tools. Return your final answer now, using the results already supplied."
 )
+STAGNATION_NOTICE = (
+    "The last tool calls returned nothing new. Do not call tools. Return your final answer now, using the results "
+    "already supplied."
+)
 DEADLINE_NOTICE = "The time limit for this task is reached. Do not call tools. Return your final answer now, using the results already supplied."
 
 # How many replies an adapter may ask to have sent again (``Reply.retry``) in one loop. Adapters bound their own
@@ -85,6 +89,11 @@ class Steering:
         self.closed = ""  # why no more messages can be delivered
         self.finish_requested = False  # the host asked the loop to stop calling tools and answer (``request_finish``)
         self.finish_notice: str | None = None
+        # Why the loop stopped calling tools: "answer" (the model answered on its own), "tool_calls", "stagnation",
+        # "output", "deadline", "finish", or what ``limit_reason`` says in place of "output".
+        self.ended_by = "answer"
+        self.limit_reason: Callable[[], str] | None = None  # which limit of the host made ``can_dispatch`` refuse
+        self.answer_recovered = ""  # how an answer cut off by the output limit was completed
 
     def put(self, text: str, id: str | None = None) -> SteeringMessage:
         if not text or not text.strip():
@@ -151,12 +160,18 @@ class LoopHooks:
     returning the text; if it raises or returns anything but text, the built-in instruction is sent and the failure is
     logged. Text given to ``AgentRun.finish`` is used instead for ``"finish"``.
 
-    ``steering`` carries messages the user sends while the loop runs (see ``Steering``)."""
+    ``steering`` carries messages the user sends while the loop runs (see ``Steering``).
+
+    ``round_listener`` hears of tool calls as they happen, so a host can persist progress. Before calls are dispatched it
+    gets ``{"type": "calls", "round": n, "calls": [{"id", "name", "arguments"}]}``; after each one finishes
+    ``{"type": "results", "round": n, "results": [{"id", "output"}]}``. Calls that are skipped are not reported. It is
+    called on the event loop, and if it raises, the turn fails (a call whose record could not be written is not run)."""
 
     validate_answer: AnswerValidator | None = None
     max_answer_repairs: int = MAX_ANSWER_REPAIRS
     finish_notice: str | Callable[[str], str] | None = None
     steering: Steering | None = None
+    round_listener: Callable[[dict[str, Any]], None] | None = None
 
     def __post_init__(self) -> None:
         if self.max_answer_repairs < 0:
@@ -242,6 +257,7 @@ async def run_single_call(
     invoke: Callable[[str, Mapping[str, Any]], Awaitable[str]],
     request_kwargs: Mapping[str, Any],
     tool_actions: list[dict[str, Any]],
+    round_listener: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str, Any, list[dict[str, Any]]]:
     """One request whose tool calls are executed and recorded, with no further round (a router that only needs the call)."""
     resends = 0
@@ -254,9 +270,22 @@ async def run_single_call(
         if resends > MAX_RETRY_REPLIES:
             raise RetryRepliesExceeded()
     for call in reply.calls:
+        _report_calls(round_listener, 1, [call])
         output = await invoke(call.name, call.arguments)
+        _report_result(round_listener, 1, call, output)
         tool_actions.append({"name": call.name, "arguments": call.arguments, "output": output, "id": call.id})
     return reply.text, response, tool_actions
+
+
+def _report_calls(listener: Callable[[dict[str, Any]], None] | None, turn: int, calls: Sequence["ToolCall"]) -> None:
+    if listener is not None and calls:
+        listener({"type": "calls", "round": turn, "calls": [
+            {"id": call.id, "name": call.name, "arguments": dict(call.arguments)} for call in calls]})
+
+
+def _report_result(listener: Callable[[dict[str, Any]], None] | None, turn: int, call: "ToolCall", output: str) -> None:
+    if listener is not None:
+        listener({"type": "results", "round": turn, "results": [{"id": call.id, "output": output}]})
 
 
 async def _answer_problem(validate: AnswerValidator, text: str, tool_actions: Sequence[Mapping[str, Any]]) -> str | None:
@@ -291,7 +320,8 @@ async def run_tool_loop(
 ) -> tuple[str, Any, list[dict[str, Any]]]:
     """Run rounds until the model answers or the budget ends. ``tool_actions`` is filled in place, so it holds every
     executed call even when a provider error ends the loop. A hard output budget checks before each dispatch, so
-    calls run in order and skipped calls are recorded but do not enter the provider transcript.
+    calls run in order. A skipped call is answered ``{"status": "not_run", "executed": false, "reason": ...}``, so the
+    model knows what did not run, and ``tool_actions`` marks it ``executed: False`` with the same ``reason``.
 
     ``hooks`` is the host's policy (see ``LoopHooks``); a ``validate_answer`` needs an adapter with
     ``append_feedback``, ``steering`` one with ``append_feedback`` and ``append_user``."""
@@ -320,7 +350,18 @@ async def run_tool_loop(
         if steering is not None and steering.pending:
             adapter.append_user(steering.take(turn))
 
-    async def finalize(notice: str) -> tuple[str, Any, list[dict[str, Any]]]:
+    def limit_reason() -> str:
+        named = steering.limit_reason() if steering is not None and steering.limit_reason is not None else ""
+        return named or "output"
+
+    async def run_call(call: ToolCall) -> str:
+        output = await invoke(call.name, call.arguments)
+        _report_result(hooks.round_listener, turn, call, output)
+        return output
+
+    async def finalize(notice: str, ended_by: str) -> tuple[str, Any, list[dict[str, Any]]]:
+        if steering is not None:
+            steering.ended_by = ended_by
         deliver_steering()
         text, final_response = await adapter.finalize(notice)
         if steering is not None:
@@ -334,16 +375,16 @@ async def run_tool_loop(
         if finish_requested():
             outcomes.note_degradation("finish_requested")
             emit("finish_requested")
-            return await finalize(resolve_finish_notice(hooks, "finish", FINISH_NOTICE))
+            return await finalize(resolve_finish_notice(hooks, "finish", FINISH_NOTICE), "finish")
         if outcomes.deadline_passed():
             outcomes.note_degradation("deadline_finalize")
-            return await finalize(resolve_finish_notice(hooks, "deadline", DEADLINE_NOTICE))
+            return await finalize(resolve_finish_notice(hooks, "deadline", DEADLINE_NOTICE), "deadline")
         if can_dispatch is not None and (not remaining or not can_dispatch()):
             if remaining:
                 notice = resolve_finish_notice(hooks, "output", OUTPUT_LIMIT_NOTICE)
-            else:
-                notice = resolve_finish_notice(hooks, "tool_calls", TOOL_LIMIT_NOTICE.format(limit=limit))
-            return await finalize(notice)
+                return await finalize(notice, limit_reason())
+            notice = resolve_finish_notice(hooks, "tool_calls", TOOL_LIMIT_NOTICE.format(limit=limit))
+            return await finalize(notice, "tool_calls")
         try:
             response = await adapter.send(
                 request_kwargs if answer_effort else effort_kwargs, remaining, bool(round_effort and not answer_effort)
@@ -385,40 +426,54 @@ async def run_tool_loop(
         turn += 1
 
         calls = list(reply.calls)
+        stopped_by = ""  # why calls within the budget were not run
         if can_dispatch is None:
-            runnable = [] if outcomes.deadline_passed() or finish_requested() else calls[:remaining]  # skipped calls are answered below
-            outputs = list(await asyncio.gather(*(invoke(call.name, call.arguments) for call in runnable)))
+            stopped_by = "deadline" if outcomes.deadline_passed() else "finish" if finish_requested() else ""
+            runnable = [] if stopped_by else calls[:remaining]
+            _report_calls(hooks.round_listener, turn, runnable)
+            outputs = list(await asyncio.gather(*(run_call(call) for call in runnable)))
         else:
             outputs = []
             for call in calls[:remaining]:
-                if not can_dispatch() or outcomes.deadline_passed() or finish_requested():
+                if not can_dispatch():
+                    stopped_by = limit_reason()
+                elif outcomes.deadline_passed():
+                    stopped_by = "deadline"
+                elif finish_requested():
+                    stopped_by = "finish"
+                if stopped_by:
                     break
-                outputs.append(await invoke(call.name, call.arguments))
+                _report_calls(hooks.round_listener, turn, [call])
+                outputs.append(await run_call(call))
         dispatched = len(outputs)
-        if can_dispatch is None:
-            outputs.extend(json.dumps({"status": "budget_exhausted", "executed": False}) for _ in calls[dispatched:])
+        reason = stopped_by or "tool_calls"
+        outputs.extend(json.dumps({"status": "not_run", "executed": False, "reason": reason})
+                       for _ in calls[dispatched:])
         for index, call in enumerate(calls):
             tool_actions.append({
                 "name": call.name,
                 "arguments": call.arguments,
-                "output": outputs[index] if index < len(outputs) else None,
+                "output": outputs[index],
                 "id": call.id,
                 # Same `turn` means the model issued the calls together.
                 "turn": turn,
                 "batch_size": len(calls),
                 "executed": index < dispatched,
+                **({} if index < dispatched else {"reason": reason}),
             })
         calls_used += dispatched
-        if can_dispatch is None:
-            adapter.append_round(reply, outputs)
-        elif dispatched:
-            adapter.append_round(replace(reply, calls=calls[:dispatched]), outputs)
+        adapter.append_round(reply, outputs)
 
+        ended_by, default_notice = "tool_calls", ""
         if budget is not None:
-            budget.record_round([(call.name, call.arguments, output) for call, output in zip(calls[:remaining], outputs)])
+            budget.record_round([(call.name, call.arguments, output)
+                                 for call, output in zip(calls[:dispatched], outputs)])
             if budget.decide(calls_used) != "finalize":
                 continue
             limit = budget.max_calls
+            if budget.last_round_was_stagnant and calls_used < budget.hard_max_calls:
+                ended_by, default_notice = "stagnation", STAGNATION_NOTICE
         elif calls_used < max_tool_calls:
             continue
-        return await finalize(resolve_finish_notice(hooks, "tool_calls", TOOL_LIMIT_NOTICE.format(limit=limit)))
+        notice = resolve_finish_notice(hooks, "tool_calls", default_notice or TOOL_LIMIT_NOTICE.format(limit=limit))
+        return await finalize(notice, ended_by)

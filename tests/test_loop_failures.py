@@ -3,8 +3,11 @@
 import asyncio
 import json
 import unittest
+from unittest import mock
 
-from pyharness import Policy, Session, Tool
+import httpx
+
+from pyharness import LLMClient, Policy, Session, Tool
 from pyharness.testing import ScriptedCall, ScriptedReply
 from pyharness.testing import ScriptedModel
 from pyharness.tool_loop import OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_NOTICE
@@ -125,6 +128,78 @@ class FailingPartsTests(unittest.IsolatedAsyncioTestCase):
         session_after.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await session_after
+
+
+class UnknownUsageTests(unittest.IsolatedAsyncioTestCase):
+    """Which failed attempts the provider may have billed. The transport is a fake: nothing is sent anywhere."""
+
+    OK = {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+          "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+
+    async def ask(self, *failures):
+        script = list(failures)
+
+        def server(request):
+            failure = script.pop(0) if script else None
+            if isinstance(failure, int):
+                return httpx.Response(failure, json={"error": {"message": "no"}})
+            if failure is not None:
+                raise failure("boom", request=request)
+            return httpx.Response(200, json=self.OK)
+
+        client = LLMClient(api_key="k", model_name="m", deployment="", base_url="http://example.invalid",
+                           transport=httpx.MockTransport(server))
+        known, unknown = [], []
+        with mock.patch("asyncio.sleep", mock.AsyncMock()):
+            text, _ = await client.generate_chat("s", "u", request_usage_callback=known.append,
+                                                 request_unknown_usage_callback=unknown.append)
+        await client.aclose()
+        return text, len(known), [item["reason"] for item in unknown]
+
+    async def test_a_timed_out_or_dropped_attempt_is_reported_as_unknown(self):
+        self.assertEqual(await self.ask(httpx.ReadTimeout), ("ok", 1, ["timeout"]))
+        self.assertEqual(await self.ask(httpx.RemoteProtocolError), ("ok", 1, ["connection"]))
+
+    async def test_an_attempt_that_cannot_have_been_billed_is_not(self):
+        for failure in (None, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, 429):
+            failures = () if failure is None else (failure,)
+            self.assertEqual(await self.ask(*failures), ("ok", 1, []), failure)
+
+    async def test_a_cancelled_request_is_unknown(self):
+        sent = asyncio.Event()
+
+        async def server(request):
+            sent.set()
+            await asyncio.Event().wait()
+
+        client = LLMClient(api_key="k", model_name="m", deployment="", base_url="http://example.invalid",
+                           transport=httpx.MockTransport(server))
+        unknown = []
+        task = asyncio.create_task(client.generate_chat("s", "u", request_unknown_usage_callback=unknown.append))
+        await sent.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await client.aclose()
+        self.assertEqual([item["reason"] for item in unknown], ["cancelled"])
+
+    async def test_a_session_counts_them_and_an_older_model_still_runs(self):
+        events = []
+        session = Session(ScriptedModel([ScriptedReply("a", unknown_requests=2), "b"]), [])
+        run = session.run("go")
+        async for event in run:
+            events.append(event.kind)
+        self.assertEqual((session.unknown_usage_requests, events.count("usage_unknown")), (2, 2))
+        await session.run("again")
+        self.assertEqual(session.unknown_usage_requests, 2)
+
+        class Older:
+            async def generate_chat(self, system_prompt, user_prompt, model_settings=None, context_id=None, tools=None,
+                                    tool_handler=None, audit_metadata=None, preloaded_history=None,
+                                    request_usage_callback=None, tool_trace=None, hooks=None, can_dispatch=None):
+                return "old", {}
+
+        self.assertEqual((await Session(Older(), []).run("go")).text, "old")
 
 
 if __name__ == "__main__":

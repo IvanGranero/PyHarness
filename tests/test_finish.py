@@ -3,11 +3,14 @@ function is told why the loop ended."""
 
 import asyncio
 import json
+import time
 import unittest
 
 from pyharness import LoopHooks, Policy, Session, Tool
 from pyharness.testing import ScriptedCall, ScriptedModel, ScriptedReply
-from pyharness.tool_loop import FINISH_NOTICE, Steering, run_tool_loop
+from pyharness.tool_loop import (
+    FINISH_NOTICE, STAGNATION_NOTICE, TOOL_LIMIT_NOTICE, Reply, Steering, ToolCall, run_tool_loop,
+)
 from pyharness.usage import TokenPricing
 
 SCHEMA = {"type": "object", "properties": {}, "required": []}
@@ -178,6 +181,99 @@ class Reasons(unittest.IsolatedAsyncioTestCase):
             round_effort_rejected=lambda *_: False, max_tool_calls=3, adaptive_budget=None, tool_actions=[],
             hooks=LoopHooks(steering=steering, finish_notice=lambda reason: reason))
         self.assertEqual(seen, ["finish"])
+
+
+class EndedBy(unittest.IsolatedAsyncioTestCase):
+    """The host learns why tool use ended and which calls did not run; the model is told the latter too."""
+
+    async def turn(self, steps, policy, *, on_look=None, pricing=None):
+        holder = {}
+
+        def look():
+            if on_look:
+                on_look(holder["run"])
+            return "x" * 300
+
+        model = ScriptedModel(steps)
+        holder["run"] = Session(model, [Tool("look", "Look.", SCHEMA, look)], policy, pricing=pricing).run("go")
+        return await holder["run"], model
+
+    async def test_an_answer_of_its_own_is_not_an_ended_turn(self):
+        result, _ = await self.turn([call(1), "done"], Policy(max_tool_calls=5))
+        self.assertEqual((result.ended_by, result.not_run, result.answer_recovered), ("answer", [], ""))
+
+    async def test_skipped_calls_are_named_to_the_model_and_the_host(self):
+        result, model = await self.turn([call(1, 2, 3), "report"], Policy(max_tool_calls=1))
+        self.assertEqual(result.ended_by, "tool_calls")
+        self.assertEqual([(item["id"], item["reason"]) for item in result.not_run],
+                         [("c2", "tool_calls"), ("c3", "tool_calls")])
+        answers = [m for m in model.requests[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in answers], ["c1", "c2", "c3"])
+        self.assertEqual(json.loads(answers[2]["content"]),
+                         {"status": "not_run", "executed": False, "reason": "tool_calls"})
+
+    async def test_each_reason_reaches_the_host(self):
+        big = {"input_tokens": 1_000_000, "output_tokens": 0}
+        look = [ScriptedReply(calls=[ScriptedCall("c1", "look", {})], usage=big), "report"]
+        cases = (
+            ("finish", [call(1, 2), "report"], Policy(max_tool_calls=5), {"on_look": lambda run: run.finish()}),
+            ("output", [call(1), call(2, 3), "report"],
+             Policy(max_tool_calls=5, tool_output_chars=100, conversation_tool_chars=120), {}),
+            ("budget", look, Policy(max_tool_calls=5, max_usd=0.5), {"pricing": TokenPricing(input=1.0)}),
+            ("context", look, Policy(max_tool_calls=5, context_window=1000), {}),
+        )
+        for reason, steps, policy, options in cases:
+            result, _ = await self.turn(steps, policy, **options)
+            self.assertEqual(result.ended_by, reason)
+            self.assertEqual({item["reason"] for item in result.not_run} - {reason}, set(), reason)
+
+    async def test_a_deadline(self):
+        result, _ = await self.turn([call(1), "report"], Policy(max_tool_calls=5, deadline_s=0.05),
+                                    on_look=lambda run: time.sleep(0.1))
+        self.assertEqual(result.ended_by, "deadline")
+
+    async def test_stagnation_is_not_reported_as_an_exhausted_budget(self):
+        for adaptive, expected, ended_by in (({"hard_max_calls": 10}, STAGNATION_NOTICE, "stagnation"),
+                                             (None, TOOL_LIMIT_NOTICE.format(limit=2), "tool_calls")):
+            replies = [Reply("", [ToolCall(str(n), "look", {})]) for n in range(2)]
+            sent, reasons = [], []
+
+            class Adapter:
+                def append_user(self, message):
+                    pass
+
+                append_feedback = append_user
+
+                async def send(self, kwargs, remaining, ready):
+                    return replies.pop(0)
+
+                def interpret(self, response):
+                    return response
+
+                def append_round(self, reply, outputs):
+                    pass
+
+                async def finalize(self, notice):
+                    sent.append(notice)
+                    return "final", None
+
+            async def same(name, arguments):
+                return "same"
+
+            steering = Steering()
+            await run_tool_loop(
+                Adapter(), invoke=same, request_kwargs={}, round_kwargs=lambda effort: {},
+                round_effort_rejected=lambda *_: False, max_tool_calls=2 if adaptive is None else 5,
+                adaptive_budget=adaptive, tool_actions=[], hooks=LoopHooks(steering=steering))
+            self.assertEqual((sent, steering.ended_by), ([expected], ended_by))
+            # A host's notice function hears "tool_calls" either way, as before.
+            replies.extend(Reply("", [ToolCall(str(n), "look", {})]) for n in range(2))
+            await run_tool_loop(
+                Adapter(), invoke=same, request_kwargs={}, round_kwargs=lambda effort: {},
+                round_effort_rejected=lambda *_: False, max_tool_calls=2 if adaptive is None else 5,
+                adaptive_budget=adaptive, tool_actions=[],
+                hooks=LoopHooks(finish_notice=lambda reason: reasons.append(reason) or reason))
+            self.assertEqual(reasons, ["tool_calls"])
 
 
 if __name__ == "__main__":

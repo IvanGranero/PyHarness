@@ -35,6 +35,7 @@ class ScriptedReply:
     text: str = ""
     calls: Sequence[ScriptedCall] = ()
     usage: Mapping[str, Any] | None = None
+    unknown_requests: int = 0  # requests before this reply that may have been billed and returned no usage
 
 
 Step = "str | ScriptedReply | BaseException | Callable[[Sequence, Sequence], object]"
@@ -44,11 +45,18 @@ class _ScriptedConversation:
     """The tool-loop adapter of a script: it keeps the neutral chat-shaped message list."""
 
     def __init__(self, model: "ScriptedModel", messages: list[dict[str, Any]], tools: Sequence[Mapping[str, Any]],
-                 on_usage: Callable[..., Any] | None = None) -> None:
+                 on_usage: Callable[..., Any] | None = None, on_unknown: Callable[..., Any] | None = None) -> None:
         self.model, self.messages, self.tools, self.on_usage = model, messages, tools, on_usage
+        self.on_unknown = on_unknown
 
     async def _ask(self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> ScriptedReply:
         response = await self.model._next(messages, tools)
+        for attempt in range(1, response.unknown_requests + 1):
+            if self.on_unknown is not None:
+                observed = self.on_unknown({"reason": "timeout", "error_type": "ProviderTimeoutError",
+                                            "attempt": attempt})
+                if inspect.isawaitable(observed):
+                    await observed
         if response.usage and self.on_usage is not None:
             observed = self.on_usage(dict(response.usage))
             if inspect.isawaitable(observed):
@@ -122,6 +130,7 @@ class ScriptedModel:
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
         can_dispatch: Callable[[], bool] | None = None,
+        request_unknown_usage_callback: Callable[..., Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         settings = model_settings or {}
         preloaded = normalize_history(preloaded_history or [])
@@ -132,7 +141,8 @@ class ScriptedModel:
                     *wire.serialize_history(records, "chat_completions")]
         specs = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("parameters", {})}
                  for t in (tools or [])] if tool_handler else []
-        conversation = _ScriptedConversation(self, messages, specs, request_usage_callback)
+        conversation = _ScriptedConversation(self, messages, specs, request_usage_callback,
+                                             request_unknown_usage_callback)
         actions: list[dict[str, Any]] = []
 
         async def invoke(name: str, arguments: Mapping[str, Any]) -> str:
@@ -142,7 +152,8 @@ class ScriptedModel:
         token = outcomes.set_deadline(float(deadline) if deadline is not None else None)
         try:
             if specs and settings.get("single_tool_call"):
-                text, _, _ = await run_single_call(conversation, invoke=invoke, request_kwargs={}, tool_actions=actions)
+                text, _, _ = await run_single_call(conversation, invoke=invoke, request_kwargs={}, tool_actions=actions,
+                                                   round_listener=hooks.round_listener if hooks is not None else None)
             elif specs:
                 text, _, _ = await run_tool_loop(
                     conversation, invoke=invoke, request_kwargs={}, round_kwargs=lambda effort: {},

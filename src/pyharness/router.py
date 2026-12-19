@@ -135,6 +135,7 @@ class TieredLLMService:
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
         can_dispatch: Callable[[], bool] | None = None,
+        unknown_usage_callback: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> str:
         tier = self._tier_for(task_name, kwargs, settings_override)
         profile = self.task_profiles.get(task_name)
@@ -144,7 +145,8 @@ class TieredLLMService:
                 key: value for key, value in settings_override.items() if key != "tier"
             })
         optional = {key: value for key, value in (
-            ("tool_trace", tool_trace), ("hooks", hooks), ("can_dispatch", can_dispatch)) if value is not None}
+            ("tool_trace", tool_trace), ("hooks", hooks), ("can_dispatch", can_dispatch),
+            ("unknown_usage_callback", unknown_usage_callback)) if value is not None}
         service = self.services[tier]
         return await service.execute_task(
             task_name, kwargs, context_id, effective_settings or None, usage_callback, tools, tool_handler,

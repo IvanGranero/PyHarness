@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pyharness import Policy, Session, Tool
+from pyharness import LoopHooks, Policy, Session, Tool
 from pyharness.testing import ScriptedCall, ScriptedReply
 from pyharness.testing import ScriptedModel
 
@@ -260,6 +260,70 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await run
             session.add_exchange("from the gui", "analysis")
             self.assertEqual(Session(ScriptedModel([]), [], transcript=path).history, session.history)
+
+
+class CrashTests(unittest.IsolatedAsyncioTestCase):
+    """What a transcript holds if the process stops mid-turn. The crash is a copy of the file taken at that moment."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "session.jsonl"
+        self.crashed = Path(directory.name) / "crashed.jsonl"
+
+    async def run_turn(self):
+        """Two calls in one reply; the file is copied while the second is running."""
+        ran = []
+
+        def look():
+            ran.append(1)
+            if len(ran) == 2:
+                self.crashed.write_bytes(self.path.read_bytes())
+            return f"result {len(ran)}"
+
+        batch = ScriptedReply(calls=[ScriptedCall("c1", "inspect", {}), ScriptedCall("c2", "inspect", {})])
+        session = Session(ScriptedModel([batch, "done"]), [tool(look)], transcript=self.path)
+        await session.send("go")
+        return session, ran
+
+    async def test_a_call_in_flight_is_restored_as_interrupted_and_not_run_again(self):
+        _, ran = await self.run_turn()
+        restored = Session(ScriptedModel(["next"]), [tool(lambda: ran.append(1))], transcript=self.crashed)
+        self.assertEqual([call["id"] for call in restored.interrupted_calls], ["c2"])
+        self.assertEqual([message["role"] for message in restored.history], ["user", "assistant", "tool", "tool"])
+        self.assertEqual(restored.history[2]["content"], "result 1")
+        self.assertEqual(json.loads(restored.history[3]["content"])["executed"], "unknown")
+        await restored.send("and now?")
+        self.assertEqual(len(ran), 2)
+        again = Session(ScriptedModel([]), [], transcript=self.crashed)  # the turn is closed: nothing is added twice
+        self.assertEqual((again.history, again.interrupted_calls), (restored.history, []))
+
+    async def test_a_half_written_end_of_turn_is_replaced_by_the_restored_turn(self):
+        await self.run_turn()
+        half = json.dumps({"type": "message", "message": {"role": "user", "content": "go"}})
+        with self.crashed.open("a", encoding="utf-8") as stream:
+            stream.write(half + "\n")
+        history = Session(ScriptedModel([]), [], transcript=self.crashed).history
+        self.assertEqual([message["role"] for message in history], ["user", "assistant", "tool", "tool"])
+        self.assertEqual(Session(ScriptedModel([]), [], transcript=self.crashed).history, history)
+
+    async def test_a_completed_turn_loads_once_and_without_interruptions(self):
+        session, _ = await self.run_turn()
+        loaded = Session(ScriptedModel([]), [], transcript=self.path)
+        self.assertEqual((loaded.history, loaded.interrupted_calls), (session.history, []))
+
+    async def test_older_transcripts_and_turns_without_tool_calls_keep_the_old_records(self):
+        await Session(ScriptedModel(["a"]), [], transcript=self.path).send("go")
+        kinds = [json.loads(line)["type"] for line in self.path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(kinds, ["message", "message"])
+        self.assertEqual(len(Session(ScriptedModel([]), [], transcript=self.path).history), 2)
+
+    async def test_a_host_round_listener_still_hears_the_calls(self):
+        events = []
+        session = Session(ScriptedModel([call(), "done"]), [tool(lambda: "x")], transcript=self.path,
+                          hooks=LoopHooks(round_listener=events.append))
+        await session.send("go")
+        self.assertEqual([event["type"] for event in events], ["calls", "results"])
 
 
 if __name__ == "__main__":

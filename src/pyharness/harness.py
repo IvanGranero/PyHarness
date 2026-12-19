@@ -21,6 +21,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -35,7 +36,7 @@ from pyharness.tool_history import HistoryRecord
 from pyharness.tool_loop import LoopHooks, Steering, SteeringMessage
 from pyharness.tool_registry import ToolRegistry
 from pyharness.transcript import Transcript
-from pyharness.usage import TokenPricing, TokenTracker
+from pyharness.usage import TokenPricing, TokenTracker, optional_argument
 
 
 __all__ = ["Approver", "Model", "RunResult", "Session", "Tool", "charge"]
@@ -95,6 +96,11 @@ class RunResult:
     text: str
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     context_id: str = ""
+    # Why the turn stopped using tools: "answer" (the model answered on its own), "tool_calls" (the call limit),
+    # "stagnation" (calls stopped returning anything new), "output", "context", "budget", "deadline" or "finish".
+    ended_by: str = "answer"
+    not_run: list[dict[str, Any]] = field(default_factory=list)  # calls asked for and skipped: name, arguments, reason
+    answer_recovered: str = ""  # how an answer cut off by the output limit was completed; "" when it was not cut off
 
 
 # Where a turn counts what it spends, as ``(tokens, usd)``: a nested turn passes what it spends on to the turn around it.
@@ -215,9 +221,14 @@ class Session:
             )
         self._transcript = Transcript(transcript) if transcript is not None else None
         self._history: list[dict[str, Any]] = self._transcript.load() if self._transcript else []
+        # Calls that were running when a previous process stopped, as found in the transcript: they may or may not
+        # have taken effect, and are not run again.
+        self.interrupted_calls = list(self._transcript.interrupted) if self._transcript else []
         self._sending = False
         self._measured: tuple[int, int] | None = None  # (tokens of the last request, history length after that turn)
         self._last_request_tokens = 0
+        # Requests of this session that may have been billed and returned no usage; budgets cannot count them.
+        self.unknown_usage_requests = 0
 
     @property
     def history(self) -> list[dict[str, Any]]:
@@ -298,7 +309,8 @@ class Session:
             self._transcript.append(added)
 
     async def _converse(self, prior: Sequence[Mapping[str, Any]], prompt: str, label: str,
-                        steering: Steering) -> tuple[RunResult, list[dict[str, Any]]]:
+                        steering: Steering, progress: Callable[[Mapping[str, Any]], None] | None = None,
+                        ) -> tuple[RunResult, list[dict[str, Any]]]:
         """One turn over ``prior``. Returns the result and what the turn adds to the conversation, which is kept also
         when the turn fails (it then rides on the raised exception as ``added``)."""
         unavailable: dict[str, str] = {}  # filled when the turn starts: what is offered and what may run agree
@@ -317,6 +329,16 @@ class Session:
         steering.listener = keep_steering
         hooks = replace(self.hooks or LoopHooks(), steering=steering)
         stopped = {"why": ""}  # which of this session's own limits made ``may_dispatch`` refuse
+        steering.limit_reason = lambda: stopped["why"]
+        if progress is not None:
+            host_listener = hooks.round_listener
+
+            def record_round(event: dict[str, Any]) -> None:
+                progress(event)
+                if host_listener is not None:
+                    host_listener(event)
+
+            hooks = replace(hooks, round_listener=record_round)
         if callable(hooks.finish_notice):
             notice_for = hooks.finish_notice
             hooks = replace(hooks, finish_notice=lambda reason: notice_for(
@@ -354,6 +376,10 @@ class Session:
             spent["input"] = int(usage.get("input_tokens") or 0)
             emit("usage", **dict(usage))
 
+        def on_unknown_usage(info: Mapping[str, Any]) -> None:
+            self.unknown_usage_requests += 1
+            emit("usage_unknown", **dict(info))
+
         def may_dispatch() -> bool:
             """The tool-output budget, the context window, and the token and USD budgets. Checked before every request and tool call."""
             if not registry.can_dispatch():
@@ -387,6 +413,7 @@ class Session:
                     self.system, prompt, settings, context_id, tools=offered, tool_handler=handler,
                     preloaded_history=_records(prior), tool_trace=trace, hooks=hooks, can_dispatch=may_dispatch,
                     request_usage_callback=on_usage,
+                    **optional_argument(self.model.generate_chat, "request_unknown_usage_callback", on_unknown_usage),
                 )
         except BaseException as exc:
             ended = "cancelled" if isinstance(exc, asyncio.CancelledError) else "the turn failed"
@@ -397,7 +424,11 @@ class Session:
                 _meter.reset(meter_token)
             steering.close(ended)  # before the run's terminal event, so a listener hears what was not delivered
         emit("text", text=text)
-        return RunResult(text=text, tool_calls=trace, context_id=context_id), _turn_messages(prompt, trace, text, asides)
+        not_run = [{key: action.get(key) for key in ("id", "name", "arguments", "reason")}
+                   for action in trace if not action.get("executed", True)]
+        result = RunResult(text=text, tool_calls=trace, context_id=context_id, ended_by=steering.ended_by,
+                           not_run=not_run, answer_recovered=steering.answer_recovered)
+        return result, _turn_messages(prompt, trace, text, asides)
 
     def run(self, prompt: str, *, label: str = "session") -> AgentRun:
         """One isolated conversation. Cancellation propagates and always releases the conversation scope."""
@@ -468,8 +499,12 @@ class Session:
 
         async def turn() -> RunResult:
             await self._compact()
+            turn_id, progress = uuid.uuid4().hex, None
+            if self._transcript:
+                self._transcript.begin(turn_id, message)
+                progress = partial(self._transcript.progress, turn_id)
             try:
-                result, added = await self._converse(self._history, message, label, steering)
+                result, added = await self._converse(self._history, message, label, steering, progress)
             except BaseException as exc:
                 added = getattr(exc, "added", [{"role": "user", "content": message}])
                 raise
@@ -477,7 +512,7 @@ class Session:
                 if "added" in locals():
                     self._history.extend(added)
                     if self._transcript:
-                        self._transcript.append(added)
+                        self._transcript.end(turn_id, added)
                     self._measured = (self._last_request_tokens, len(self._history)) if self._last_request_tokens else None
             return result
 

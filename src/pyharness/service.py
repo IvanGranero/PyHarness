@@ -16,7 +16,7 @@ from pyharness.structured import SchemaRegistry
 from pyharness.task_model import TaskModel
 from pyharness.tool_loop import LoopHooks
 from pyharness.tool_history import HistoryRecord
-from pyharness.usage import TokenPricing, TokenTracker
+from pyharness.usage import TokenPricing, TokenTracker, optional_argument
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +79,7 @@ class LLMService:
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
         can_dispatch: Callable[[], bool] | None = None,
+        unknown_usage_callback: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> str:
         """Render and execute one configured prompt task. ``tool_trace`` receives the executed
         tool calls with their outputs. ``hooks`` is the host's tool-loop policy (``LoopHooks``). ``can_dispatch`` is asked
@@ -158,6 +159,15 @@ class LLMService:
                     if inspect.isawaitable(callback_result):
                         await callback_result
 
+        async def record_unknown_usage(info: Mapping[str, Any]) -> None:
+            self.tracker.add_unknown_usage(task_name, self.model_name, getattr(self, "tier", ""))
+            outcomes.note_unknown_usage()
+            audit_meta["usage"]["requests_unknown"] = audit_meta["usage"].get("requests_unknown", 0) + 1
+            if unknown_usage_callback is not None:
+                callback_result = unknown_usage_callback(info)
+                if inspect.isawaitable(callback_result):
+                    await callback_result
+
         try:
             result_text, usage_dict = await self.model.generate_chat(
                 system_prompt,
@@ -172,6 +182,7 @@ class LLMService:
                 tool_trace=tool_trace,
                 hooks=hooks,
                 can_dispatch=can_dispatch,
+                **optional_argument(self.model.generate_chat, "request_unknown_usage_callback", record_unknown_usage),
             )
         finally:
             outcomes.note_call(task_name, self.model_name, time.time() - start_time)

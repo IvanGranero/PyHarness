@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from pyharness.budgets import (
@@ -167,6 +168,45 @@ class LedgerThroughServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("today", str(raised.exception))
         ledger.close()
         self.assertEqual(sum(row["calls"] for row in store.rows), 1)
+
+
+class UnknownUsageTests(unittest.IsolatedAsyncioTestCase):
+    """A request that returned no usage is counted apart; no number is invented for it."""
+
+    def ledger(self, store, *windows):
+        ledger = UsageLedger(store, LLMBudgets(windows=windows), flush_interval=3600, clock=Clock())
+        self.addCleanup(ledger.close)
+        return ledger
+
+    async def test_unknown_requests_are_counted_apart_and_named_in_a_breach(self):
+        store = MemoryStore()
+        ledger = self.ledger(store, BudgetWindow(name="day", period="day", hard_usd=0.05))
+        tracker = TokenTracker(pricing=TokenPricing(input=1, output=1, cached=1))
+        tracker.set_sink(lambda item: ledger.record(replace(item, at=DAY1)))
+        ledger.record(record(cost=0.04))
+        self.assertEqual(ledger.breaches(), [])
+        tracker.add_unknown_usage("t", "m", "fast")
+        snapshot = tracker.snapshot()
+        self.assertEqual((snapshot.calls, snapshot.unknown_calls, snapshot.cost), (0, 1, 0.0))
+        self.assertEqual(ledger.breaches(), [])  # an unknown request adds no spend
+        ledger.record(record(cost=0.02))
+        breach = ledger.breaches()[0]
+        self.assertEqual(breach.unknown_calls, 1)
+        self.assertIn("1 request(s) of unknown usage", breach.message)
+        totals = ledger.report().project
+        self.assertEqual((totals.calls, totals.unknown_calls, round(totals.cost, 6)), (2, 1, 0.06))
+
+    async def test_rows_stored_before_the_count_existed_still_load(self):
+        store = MemoryStore()
+        store.rows.append({"run_key": "adhoc", "phase": "p", "task_name": "t", "tier": "fast", "model": "m",
+                           "usage_date": DAY1.date().isoformat(), "calls": 3, "cost_usd": 0.5})
+        totals = self.ledger(store).report().project
+        self.assertEqual((totals.calls, totals.unknown_calls), (3, 0))
+
+    async def test_a_breach_without_unknown_requests_does_not_mention_them(self):
+        ledger = self.ledger(MemoryStore(), BudgetWindow(name="day", period="day", hard_usd=0.01))
+        ledger.record(record(cost=0.02))
+        self.assertNotIn("unknown", ledger.breaches()[0].message)
 
 
 if __name__ == "__main__":

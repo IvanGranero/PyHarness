@@ -104,11 +104,14 @@ class ProviderHTTPError(Exception):
 
 
 class ProviderConnectionError(Exception):
-    """Transport-level failure: connect/read/write/protocol errors or an undecodable body."""
+    """Transport-level failure: connect/read/write/protocol errors or an undecodable body.
 
-    def __init__(self, message: str) -> None:
+    ``may_have_been_billed`` is False only when the request certainly never reached the provider."""
+
+    def __init__(self, message: str, *, may_have_been_billed: bool = True) -> None:
         super().__init__(message)
         self.message = message
+        self.may_have_been_billed = may_have_been_billed
 
 
 class ProviderTimeoutError(ProviderConnectionError):
@@ -124,6 +127,10 @@ OVERLOAD_ATTEMPTS = 5
 TIMEOUT_RETRIES = 1
 OVERLOAD_BASE_DELAY_S = 20.0
 OVERLOAD_MAX_DELAY_S = 120.0
+
+# The request was never sent, so the provider cannot have billed it.
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError,
+                    httpx.LocalProtocolError, httpx.UnsupportedProtocol)
 
 
 def _is_retryable_error(exc: BaseException) -> bool:
@@ -260,9 +267,11 @@ class _ProviderClient:
             try:
                 response = await pool.http.post(self._base_url + path, params=self._query, json=body, timeout=timeout)
             except httpx.TimeoutException as exc:
-                raise ProviderTimeoutError(f"Request timed out ({type(exc).__name__}: {exc})") from exc
+                raise ProviderTimeoutError(f"Request timed out ({type(exc).__name__}: {exc})",
+                                           may_have_been_billed=not isinstance(exc, _NOT_SENT_ERRORS)) from exc
             except httpx.TransportError as exc:
-                raise ProviderConnectionError(f"Connection error ({type(exc).__name__}: {exc})") from exc
+                raise ProviderConnectionError(f"Connection error ({type(exc).__name__}: {exc})",
+                                              may_have_been_billed=not isinstance(exc, _NOT_SENT_ERRORS)) from exc
             return self._decode(response)
         finally:
             pool.inflight -= 1
@@ -343,6 +352,9 @@ class LLMClient:
         )
         self._usage_observer: ContextVar[Any] = ContextVar(
             f"llm_usage_observer_{id(self)}", default=None
+        )
+        self._unknown_usage_observer: ContextVar[Any] = ContextVar(
+            f"llm_unknown_usage_observer_{id(self)}", default=None
         )
         if self.audit_log_dir:
             logger.info("LLM audit logs will be written to %s", self.audit_log_dir)
@@ -597,6 +609,25 @@ class LLMClient:
             except Exception:
                 logger.exception("Usage observer failed after a successful provider request")
 
+    async def _observe_unknown(self, attempt: int, exc: BaseException) -> None:
+        """Report an attempt that the provider may have billed although no usage came back."""
+        if isinstance(exc, asyncio.CancelledError):
+            reason = "cancelled"
+        elif isinstance(exc, ProviderConnectionError) and exc.may_have_been_billed:
+            reason = "timeout" if isinstance(exc, ProviderTimeoutError) else "connection"
+        else:  # an error status from the provider, or a request that was never sent
+            return
+        observer_context = getattr(self, "_unknown_usage_observer", None)
+        observer = observer_context.get() if observer_context is not None else None
+        if observer is None:
+            return
+        try:
+            observed = observer({"reason": reason, "error_type": type(exc).__name__, "attempt": attempt})
+            if inspect.isawaitable(observed):
+                await observed
+        except Exception:
+            logger.exception("Unknown-usage observer failed")
+
     async def _with_retries(
         self,
         coro_factory: Callable[[], Awaitable[Any]],
@@ -620,15 +651,21 @@ class LLMClient:
             await self._await_request_gates()
             started_at = datetime.now().astimezone()
             started_clock = asyncio.get_running_loop().time()
+            answered = False
             try:
                 response = await coro_factory()
+                answered = True
                 self._audit_attempt(attempt, "success", started_at, started_clock, request_details, response=response)
                 await self._observe_success(response)
                 return response
             except asyncio.CancelledError as exc:
                 self._audit_attempt(attempt, "cancelled", started_at, started_clock, request_details, exc=exc)
+                if not answered:
+                    await self._observe_unknown(attempt, exc)
                 raise
             except Exception as exc:
+                if not answered:
+                    await self._observe_unknown(attempt, exc)
                 retryable = _is_retryable_error(exc)
                 overloaded = is_overloaded_error(exc)
                 limit = max(attempts, OVERLOAD_ATTEMPTS) if overloaded else attempts
@@ -696,15 +733,23 @@ class LLMClient:
                         await self._await_request_gates()
                         sub_started_at = datetime.now().astimezone()
                         sub_started_clock = asyncio.get_running_loop().time()
+                        answered = False
                         try:
                             response = await coro_factory()
+                            answered = True
                             self._audit_attempt(
                                 attempt, "success_after_pool_rebuild", sub_started_at, sub_started_clock,
                                 request_details, response=response,
                             )
                             await self._observe_success(response)
                             return response
+                        except asyncio.CancelledError as sub_exc:
+                            if not answered:
+                                await self._observe_unknown(attempt, sub_exc)
+                            raise
                         except Exception as sub_exc:
+                            if not answered:
+                                await self._observe_unknown(attempt, sub_exc)
                             sub_retryable = _is_retryable_error(sub_exc)
                             if isinstance(sub_exc, ProviderTimeoutError):
                                 timeouts += 1
@@ -932,10 +977,11 @@ class LLMClient:
         text: str,
         response: Any,
         request_kwargs: Mapping[str, Any],
-    ) -> tuple[str, Any]:
+    ) -> tuple[str, Any, str]:
         """Answer a length-limited response: continue partial text, or retry an empty one with more room.
 
-        One extra request at most; any failure leaves the original outcome untouched."""
+        One extra request at most; any failure leaves the original outcome untouched. The last item says how the answer
+        was recovered, "" when it was not."""
         kwargs = {key: value for key, value in request_kwargs.items() if key != "parallel_tool_calls"}
         followup = list(messages)
         evidence = self._evidence_message(tool_actions)
@@ -954,7 +1000,7 @@ class LLMClient:
         else:
             widened = self._widen_after_truncation(kwargs)
             if widened is None:
-                return text, response
+                return text, response, ""
             kwargs, label = widened
             thinking = self._response_thinking(response).strip()
             if thinking:
@@ -979,7 +1025,7 @@ class LLMClient:
             addition = self._response_text(follow)
         except Exception as exc:  # noqa: BLE001 - recovery must never turn a usable partial result into a failure
             logger.warning("Truncation recovery (%s) failed; keeping the truncated response: %s", label, exc)
-            return text, response
+            return text, response, ""
         if partial:
             try:
                 replacement = json.loads(addition)
@@ -987,9 +1033,9 @@ class LLMClient:
                 replacement = None
             if isinstance(replacement, dict):
                 outcomes.note_degradation("output_replaced_after_truncation")
-                return addition, follow
+                return addition, follow, "output_replaced_after_truncation"
         outcomes.note_degradation(label)
-        return (text + addition if partial else addition), follow
+        return (text + addition if partial else addition), follow, label
 
     # ---- Public entrypoint ----------------------------------------------------
 
@@ -1007,6 +1053,7 @@ class LLMClient:
         tool_trace: list[dict[str, Any]] | None = None,
         hooks: LoopHooks | None = None,
         can_dispatch: Callable[[], bool] | None = None,
+        request_unknown_usage_callback: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Run one chat task. ``tool_trace``, when given, receives every executed tool call
         (name, arguments, output) -- also when the run is cancelled or fails part-way. ``hooks`` apply to the tool loop;
@@ -1056,8 +1103,10 @@ class LLMClient:
         tool_actions: list[dict[str, Any]] = []
         response_obj: Any = None
         audit_attempts: list[dict[str, Any]] = []
+        recovery = ""  # how an answer cut off by the output limit was completed
         audit_token = self._active_audit_attempts.set(audit_attempts)
         usage_token = self._usage_observer.set(request_usage_callback)
+        unknown_token = self._unknown_usage_observer.set(request_unknown_usage_callback)
         deadline_token = outcomes.set_deadline(float(settings["deadline_s"]) if settings.get("deadline_s") is not None else None)
 
         def with_steering(base: Sequence[ChatMessage]) -> list[ChatMessage]:
@@ -1082,6 +1131,7 @@ class LLMClient:
                 if single:
                     text, response_obj, tool_actions = await run_single_call(
                         adapter, invoke=invoke, request_kwargs=request_kwargs, tool_actions=tool_actions,
+                        round_listener=hooks.round_listener if hooks is not None else None,
                     )
                 else:
                     text, response_obj, tool_actions = await run_tool_loop(
@@ -1137,7 +1187,7 @@ class LLMClient:
                     )
                     text = wire.chat_message(response_obj).get("content") or ""
             if outcomes.normalize_finish_reason(outcomes.finish_reason_of(response_obj)) == "length":
-                text, response_obj = await self._recover_truncation(
+                text, response_obj, recovery = await self._recover_truncation(
                     client=client, client_key=client_key, system_prompt=request_system, messages=with_steering(messages),
                     tool_actions=tool_actions, text=text if isinstance(text, str) else "",
                     response=response_obj, request_kwargs=request_kwargs,
@@ -1145,6 +1195,7 @@ class LLMClient:
         except BaseException as exc:
             self._active_audit_attempts.reset(audit_token)
             self._usage_observer.reset(usage_token)
+            self._unknown_usage_observer.reset(unknown_token)
             outcomes.reset_deadline(deadline_token)
             if tool_trace is not None:
                 tool_trace.extend(tool_actions)
@@ -1162,6 +1213,7 @@ class LLMClient:
         else:
             self._active_audit_attempts.reset(audit_token)
             self._usage_observer.reset(usage_token)
+            self._unknown_usage_observer.reset(unknown_token)
             outcomes.reset_deadline(deadline_token)
         audit_messages = with_steering(audit_messages)
 
@@ -1180,6 +1232,10 @@ class LLMClient:
 
         usage = self._normalize_usage(wire.response_usage(response_obj))
         usage["completion_status"] = completion_status
+        if recovery:  # completion_status then describes the follow-up response, not the one that was cut off
+            usage["truncation_recovery"] = recovery
+            if hooks is not None and hooks.steering is not None:
+                hooks.steering.answer_recovered = recovery
         self._audit_log(
             audit_messages, text, context_id, tool_actions,
             {**(audit_metadata or {}), "completion_status": completion_status},
