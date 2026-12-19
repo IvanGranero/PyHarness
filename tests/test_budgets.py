@@ -7,7 +7,9 @@ from pyharness.budgets import (
 )
 import httpx
 
-from pyharness import LLMClient, TokenPricing
+from pyharness import LLMClient, Session, TokenPricing, outcomes
+from pyharness.router import TieredLLMService
+from pyharness.testing import ScriptedModel, ScriptedReply
 from pyharness.prompts import PromptCatalog
 from pyharness.service import LLMService
 from pyharness.usage import TokenTracker, UsageRecord
@@ -207,6 +209,25 @@ class UnknownUsageTests(unittest.IsolatedAsyncioTestCase):
         ledger = self.ledger(MemoryStore(), BudgetWindow(name="day", period="day", hard_usd=0.01))
         ledger.record(record(cost=0.02))
         self.assertNotIn("unknown", ledger.breaches()[0].message)
+
+
+class UnknownUsageThroughTasksTests(unittest.IsolatedAsyncioTestCase):
+    """A session on a named task counts unknown requests through every layer between it and the model."""
+
+    async def counts(self, routed, unknown):
+        prompts = PromptCatalog({"t": {"system": "s", "template": "{request}", "tier": "main", "model_settings": {}}})
+        service = LLMService(ScriptedModel([ScriptedReply("ok", unknown_requests=unknown)]), "m", TokenPricing(), prompts)
+        target = TieredLLMService({"main": service}, prompts, ["main"]) if routed else service
+        session = Session(target.task_model("t", message_variable="request"), [])
+        with outcomes.collect_stage("stage", "context") as collector:
+            await session.run("go")
+        return (session.unknown_usage_requests, service.tracker.snapshot().unknown_calls,
+                collector.summary()["requests_usage_unknown"])
+
+    async def test_through_the_service_and_the_router(self):
+        for routed in (False, True):
+            self.assertEqual(await self.counts(routed, 2), (2, 2, 2), routed)
+            self.assertEqual(await self.counts(routed, 0), (0, 0, 0), routed)
 
 
 if __name__ == "__main__":

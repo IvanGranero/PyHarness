@@ -117,6 +117,13 @@ class SeveralTests(Directories):
                     after = page["next_after"]
             self.assertEqual(found, whole, name)
 
+    async def test_a_page_that_runs_out_of_time_says_so(self):
+        (self.root / "a.txt").write_text("x\n" * 20)
+        grep = self.tools()["grep"]
+        with mock.patch.object(workspace, "GREP_TIME_S", -1), mock.patch.object(workspace, "READ_CHUNK_BYTES", 8):
+            self.assertEqual((await grep("x"))["truncated_by"], ["time"])
+        self.assertNotIn("truncated_by", await grep("x"))
+
     async def test_a_cut_line_is_counted(self):
         (self.root / "a.txt").write_text("x" * 400 + "\nx\n")
         self.assertEqual((await self.tools()["grep"]("x"))["lines_cut"], 1)

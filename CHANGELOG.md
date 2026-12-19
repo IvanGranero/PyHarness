@@ -41,6 +41,9 @@ compatible where possible, but carry no stable-version guarantee yet.
 
 ### Changed
 
+- A turn that is cancelled or fails in the middle of a tool round keeps that round: finished calls with their results,
+  running ones answered `interrupted` and listed in `Session.interrupted_calls` (before: the whole round was dropped).
+
 - `read`'s `truncated` now means a limit cost output. A window that simply ends before the file does, or starts after
   line 1, is no longer `truncated`: use `next_offset`.
 - A tool call skipped by a limit, deadline or finish request is answered `{"status": "not_run", "executed": false,
@@ -48,6 +51,8 @@ compatible where possible, but carry no stable-version guarantee yet.
   `tool_actions` entry now holds that output and a `reason`. `executed` is unchanged.
 - An adaptive tool budget that ends because calls bring nothing new says so, not that the budget is exhausted.
 - A transcript with tool calls has new record types that earlier versions cannot read.
+
+Applications upgrading from an earlier revision: see [MIGRATION.md](MIGRATION.md).
 
 ### Removed before release
 

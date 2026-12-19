@@ -221,8 +221,8 @@ class Session:
             )
         self._transcript = Transcript(transcript) if transcript is not None else None
         self._history: list[dict[str, Any]] = self._transcript.load() if self._transcript else []
-        # Calls that were running when a previous process stopped, as found in the transcript: they may or may not
-        # have taken effect, and are not run again.
+        # Calls that were running when the last turn was cut off (also one of a previous process, found in the
+        # transcript): they may or may not have taken effect, and are not run again. ``send`` clears it.
         self.interrupted_calls = list(self._transcript.interrupted) if self._transcript else []
         self._sending = False
         self._measured: tuple[int, int] | None = None  # (tokens of the last request, history length after that turn)
@@ -418,6 +418,8 @@ class Session:
         except BaseException as exc:
             ended = "cancelled" if isinstance(exc, asyncio.CancelledError) else "the turn failed"
             exc.added = _turn_messages(prompt, trace, None, asides)  # type: ignore[attr-defined]
+            exc.interrupted = [{key: action.get(key) for key in ("id", "name", "arguments")}  # type: ignore[attr-defined]
+                               for action in trace if action.get("interrupted")]
             raise
         finally:
             if meter_token is not None:
@@ -498,6 +500,7 @@ class Session:
         steering = Steering()
 
         async def turn() -> RunResult:
+            self.interrupted_calls = []
             await self._compact()
             turn_id, progress = uuid.uuid4().hex, None
             if self._transcript:
@@ -507,6 +510,7 @@ class Session:
                 result, added = await self._converse(self._history, message, label, steering, progress)
             except BaseException as exc:
                 added = getattr(exc, "added", [{"role": "user", "content": message}])
+                self.interrupted_calls = getattr(exc, "interrupted", [])
                 raise
             finally:
                 if "added" in locals():

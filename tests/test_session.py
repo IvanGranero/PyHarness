@@ -312,6 +312,44 @@ class CrashTests(unittest.IsolatedAsyncioTestCase):
         loaded = Session(ScriptedModel([]), [], transcript=self.path)
         self.assertEqual((loaded.history, loaded.interrupted_calls), (session.history, []))
 
+    async def test_a_cancelled_round_keeps_what_ran_and_marks_what_was_running(self):
+        running = asyncio.Event()
+        ran = []
+
+        async def look():
+            ran.append(1)
+            if len(ran) == 2:
+                running.set()
+                await asyncio.Event().wait()
+            return f"result {len(ran)}"
+
+        batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "inspect", {}) for n in (1, 2, 3)])
+        session = Session(ScriptedModel([batch, "next"]), [tool(look)], transcript=self.path)
+        run = session.send("go")
+        await running.wait()
+        run.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run
+        self.assertEqual([call["id"] for call in session.interrupted_calls], ["c2"])
+        self.assertEqual([m["role"] for m in session.history], ["user", "assistant", "tool", "tool"])  # not c3
+        self.assertEqual(session.history[2]["content"], "result 1")
+        self.assertEqual(json.loads(session.history[3]["content"])["status"], "interrupted")
+        self.assertEqual(Session(ScriptedModel([]), [], transcript=self.path).history, session.history)
+        await session.send("again")
+        self.assertEqual(session.interrupted_calls, [])
+
+    async def test_a_call_whose_record_could_not_be_written_is_not_reported_as_run(self):
+        ran = []
+
+        def refuse(event):
+            raise OSError("disk full")
+
+        session = Session(ScriptedModel([call()]), [tool(lambda: ran.append(1))],
+                          hooks=LoopHooks(round_listener=refuse))
+        with self.assertRaises(OSError):
+            await session.send("go")
+        self.assertEqual((ran, session.interrupted_calls, [m["role"] for m in session.history]), ([], [], ["user"]))
+
     async def test_older_transcripts_and_turns_without_tool_calls_keep_the_old_records(self):
         await Session(ScriptedModel(["a"]), [], transcript=self.path).send("go")
         kinds = [json.loads(line)["type"] for line in self.path.read_text(encoding="utf-8").splitlines()]

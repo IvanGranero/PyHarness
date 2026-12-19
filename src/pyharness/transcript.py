@@ -18,11 +18,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-INTERRUPTED_OUTPUT = json.dumps({
-    "status": "interrupted", "executed": "unknown",
-    "error": "The session stopped while this call ran; it may or may not have taken effect. Check before repeating it.",
-})
-
+from pyharness.tool_loop import INTERRUPTED_OUTPUT
 
 def _restore(turn: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The messages of an unfinished turn, and the calls in it that have no recorded result."""

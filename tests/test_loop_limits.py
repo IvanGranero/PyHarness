@@ -173,6 +173,29 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(outcomes.deadline_passed())  # the scope ended with the call
 
 
+class CutOffRoundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_cancelled_parallel_round_keeps_finished_calls_and_marks_running_ones(self):
+        waiting = asyncio.Event()
+
+        async def invoke(name, arguments):
+            if name == "slow":
+                waiting.set()
+                await asyncio.Event().wait()
+            return "done"
+
+        actions = []
+        adapter = FakeAdapter([Reply("", [ToolCall("1", "fast", {}), ToolCall("2", "slow", {})])])
+        task = asyncio.create_task(run_tool_loop(
+            adapter, invoke=invoke, request_kwargs={}, round_kwargs=lambda effort: {},
+            round_effort_rejected=lambda *_: False, max_tool_calls=5, adaptive_budget=None, tool_actions=actions))
+        await waiting.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual([(a["id"], a.get("interrupted", False)) for a in actions], [("1", False), ("2", True)])
+        self.assertEqual(actions[0]["output"], "done")
+
+
 class ToolTextTests(unittest.IsolatedAsyncioTestCase):
     async def run_tool(self, returned, limits=Policy()):
         provider = ScriptedModel([call(), "done"])

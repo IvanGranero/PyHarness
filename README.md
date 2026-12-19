@@ -193,13 +193,14 @@ result.answer_recovered   # not "" when an answer cut off by the output limit wa
 session.history      # a copy of the conversation
 ```
 
-One `send` at a time per session. If a turn fails or is cancelled, the finished tool rounds stay in the history.
+One `send` at a time per session. If a turn fails or is cancelled, the calls it ran stay in the history.
 
 With a `transcript`, each tool call is written to the file before it runs and its result when it finishes, so a crash does
 not lose the turn. On the next load, finished rounds are back in the history and a call that was still running is answered
 `{"status": "interrupted", "executed": "unknown", ...}` and listed in `session.interrupted_calls`. Nothing is run again:
-check what such a call did before you send the message again. A turn that was cancelled or failed while the process kept
-running is saved as before, with its finished rounds only. PyHarness versions before this feature cannot read a
+check what such a call did before you send the message again. A turn that is cancelled or fails while the process keeps
+running is kept the same way, with or without a transcript: finished calls with their results, running ones as
+`interrupted` in `session.interrupted_calls` (the next `send` clears the list). PyHarness versions before this feature cannot read a
 transcript that holds turns with tool calls.
 
 **Saving and compacting.**
@@ -525,6 +526,10 @@ A rejected answer is reported as an `answer_rejected` event. Answers are checked
 `lambda reason: ...`, with `"tool_calls"`, `"output"`, `"deadline"`, `"budget"` (`max_total_tokens`, `max_usd`),
 `"context"` (`context_window`) or `"finish"` (below), so that the answer can say what ended the work.
 
+`tool_actions` also lists skipped calls (`executed: False`, with a `reason`). `round_listener=callback` hears of calls as
+they happen: `{"type": "calls", "round", "calls"}` before they run and `{"type": "results", "round", "results"}` as each
+finishes, for showing or saving progress. If it raises, the turn fails.
+
 ## Steering a running turn ([examples/05_steering_and_approvals.py](examples/05_steering_and_approvals.py))
 
 ```python
@@ -703,6 +708,11 @@ The `Provider*` classes are in `pyharness.providers.client`.
 - Approval grants permission; it does not isolate a tool. Supply only tools you authorize.
 - Prompts and replies are written to disk only if you ask: `LLMClient(audit_log_dir=...)` writes an audit log and
   `Session(transcript=...)` a transcript. Both hold full conversations, never the API key. Treat them as sensitive.
+
+## Upgrading
+
+[MIGRATION.md](MIGRATION.md) says what an application built on PyHarness has to change after an update. Read it before you
+move a pinned revision: some behaviour changes do not raise an error.
 
 ## Contributing
 

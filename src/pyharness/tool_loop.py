@@ -44,6 +44,11 @@ STAGNATION_NOTICE = (
     "The last tool calls returned nothing new. Do not call tools. Return your final answer now, using the results "
     "already supplied."
 )
+# The answer of a call that was running when its turn stopped (cancelled, failed, or the process died).
+INTERRUPTED_OUTPUT = json.dumps({
+    "status": "interrupted", "executed": "unknown",
+    "error": "The turn stopped while this call ran; it may or may not have taken effect. Check before repeating it.",
+})
 DEADLINE_NOTICE = "The time limit for this task is reached. Do not call tools. Return your final answer now, using the results already supplied."
 
 # How many replies an adapter may ask to have sent again (``Reply.retry``) in one loop. Adapters bound their own
@@ -271,9 +276,16 @@ async def run_single_call(
             raise RetryRepliesExceeded()
     for call in reply.calls:
         _report_calls(round_listener, 1, [call])
-        output = await invoke(call.name, call.arguments)
-        _report_result(round_listener, 1, call, output)
-        tool_actions.append({"name": call.name, "arguments": call.arguments, "output": output, "id": call.id})
+        action = {"name": call.name, "arguments": call.arguments, "output": None, "id": call.id}
+        try:
+            action["output"] = await invoke(call.name, call.arguments)
+            _report_result(round_listener, 1, call, action["output"])
+        except BaseException:
+            if action["output"] is None:
+                action.update(output=INTERRUPTED_OUTPUT, interrupted=True)
+            tool_actions.append(action)
+            raise
+        tool_actions.append(action)
     return reply.text, response, tool_actions
 
 
@@ -354,8 +366,8 @@ async def run_tool_loop(
         named = steering.limit_reason() if steering is not None and steering.limit_reason is not None else ""
         return named or "output"
 
-    async def run_call(call: ToolCall) -> str:
-        output = await invoke(call.name, call.arguments)
+    async def run_call(call: ToolCall, index: int, finished: dict[int, str]) -> str:
+        output = finished[index] = await invoke(call.name, call.arguments)
         _report_result(hooks.round_listener, turn, call, output)
         return output
 
@@ -427,24 +439,38 @@ async def run_tool_loop(
 
         calls = list(reply.calls)
         stopped_by = ""  # why calls within the budget were not run
-        if can_dispatch is None:
-            stopped_by = "deadline" if outcomes.deadline_passed() else "finish" if finish_requested() else ""
-            runnable = [] if stopped_by else calls[:remaining]
-            _report_calls(hooks.round_listener, turn, runnable)
-            outputs = list(await asyncio.gather(*(run_call(call) for call in runnable)))
-        else:
-            outputs = []
-            for call in calls[:remaining]:
-                if not can_dispatch():
-                    stopped_by = limit_reason()
-                elif outcomes.deadline_passed():
-                    stopped_by = "deadline"
-                elif finish_requested():
-                    stopped_by = "finish"
-                if stopped_by:
-                    break
-                _report_calls(hooks.round_listener, turn, [call])
-                outputs.append(await run_call(call))
+        started = 0  # the first ``started`` calls were dispatched
+        finished: dict[int, str] = {}
+        try:
+            if can_dispatch is None:
+                stopped_by = "deadline" if outcomes.deadline_passed() else "finish" if finish_requested() else ""
+                runnable = [] if stopped_by else calls[:remaining]
+                _report_calls(hooks.round_listener, turn, runnable)
+                started = len(runnable)
+                outputs = list(await asyncio.gather(
+                    *(run_call(call, index, finished) for index, call in enumerate(runnable))))
+            else:
+                outputs = []
+                for index, call in enumerate(calls[:remaining]):
+                    if not can_dispatch():
+                        stopped_by = limit_reason()
+                    elif outcomes.deadline_passed():
+                        stopped_by = "deadline"
+                    elif finish_requested():
+                        stopped_by = "finish"
+                    if stopped_by:
+                        break
+                    _report_calls(hooks.round_listener, turn, [call])
+                    started = index + 1
+                    outputs.append(await run_call(call, index, finished))
+        except BaseException:
+            # The turn is cut off in the middle of a round: what ran, or may have, must not vanish from the history.
+            tool_actions.extend({
+                "name": call.name, "arguments": call.arguments, "id": call.id, "turn": turn,
+                "batch_size": len(calls), "executed": True, "output": finished.get(index, INTERRUPTED_OUTPUT),
+                **({} if index in finished else {"interrupted": True}),
+            } for index, call in enumerate(calls[:started]))
+            raise
         dispatched = len(outputs)
         reason = stopped_by or "tool_calls"
         outputs.extend(json.dumps({"status": "not_run", "executed": False, "reason": reason})
