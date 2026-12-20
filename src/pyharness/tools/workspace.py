@@ -46,8 +46,8 @@ from pyharness.access import Access, Request
 from pyharness.harness import Tool
 from pyharness.sandbox import Sandbox
 
-__all__ = ["Command", "Workspace", "bash_tool", "command_tool", "workspace_read_tools", "workspace_tools",
-           "workspace_write_tools"]
+__all__ = ["Command", "Workspace", "bash_tool", "command_tool", "read_request", "workspace_read_tools",
+           "workspace_tools", "workspace_write_tools"]
 
 MAX_READ_LINES = 2000
 MAX_LINE_CHARS = 2000
@@ -61,6 +61,7 @@ READ_CHUNK_BYTES = 1024 * 1024
 GREP_TIME_S = 30
 MAX_COMMAND_OUTPUT_BYTES = 16000
 MAX_COMMAND_TIMEOUT_S = 600
+DEFAULT_COMMAND_TIMEOUT_S = 120
 SKIPPED_DIRECTORIES = frozenset({
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache",
 })
@@ -311,6 +312,21 @@ def _check_ranges(ranges: Any) -> list[tuple[int, int]]:
     return [(first, last) for first, last in ranges]
 
 
+def read_request(offset: int | None = None, limit: int | None = None,
+                 ranges: list[list[int]] | None = None) -> tuple[int, int | None, list[tuple[int, int]] | None]:
+    """``(offset, limit, ranges)`` of a ``read`` call as the tool understands it. Models fill optional arguments with
+    empty values, so an empty one is the same as none: ``None``, ``0`` or ``[]``. A host that wraps ``read`` (to limit
+    what it may see) has to decide on these values, not on the raw arguments."""
+    offset = offset or 1
+    limit = limit or None
+    if ranges is None or (isinstance(ranges, (list, tuple)) and not ranges):
+        return offset, limit, None
+    if offset != 1 or limit is not None:
+        raise ValueError("Give ranges or offset and limit, not both: drop offset and limit to read the ranges, "
+                         "or drop ranges to read from offset")
+    return 1, None, _check_ranges(ranges)
+
+
 def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> list[Tool]:
     """``read`` and ``grep`` for an agent that must search files without running commands."""
     workspace = Workspace(root, access)
@@ -338,56 +354,72 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
         return {"path": path, "total_lines": total, "ranges": results,
                 "truncated": any(result["truncated"] for result in results)}
 
-    async def read(path: str, offset: int = 1, limit: int | None = None,
+    async def read(path: str, offset: int | None = 1, limit: int | None = None,
                    ranges: list[list[int]] | None = None) -> dict[str, Any]:
-        windows = None
-        if ranges is not None:
-            if offset != 1 or limit is not None:
-                raise ValueError("Give either ranges or offset and limit, not both")
-            windows = _check_ranges(ranges)
+        offset, limit, windows = read_request(offset, limit, ranges)
         target = await workspace.authorize(path, "read")
         if windows is not None:
             return await asyncio.to_thread(read_ranges, target, path, windows)
         return await asyncio.to_thread(read_lines, target, path, offset, limit)
 
-    async def grep(pattern: str | None = None, path: str = ".", glob: str = "", ignore_case: bool = False,
-                   after: str = "", patterns: list[str] | None = None) -> dict[str, Any]:
-        labelled = bool(patterns)
-        if labelled and (pattern or not isinstance(patterns, (list, tuple)) or len(patterns) > MAX_PATTERNS
-                         or not all(isinstance(item, str) and item for item in patterns)):
-            raise ValueError(f"patterns must be a list of 1 to {MAX_PATTERNS} expressions, given without pattern")
-        if not labelled and pattern is None:
+    async def grep(pattern: str | None = None, path: str | None = ".", glob: str | None = "",
+                   ignore_case: bool | None = False, after: str | None = "",
+                   patterns: list[str] | None = None) -> dict[str, Any]:
+        listed = patterns if patterns is not None else []
+        if not isinstance(listed, (list, tuple)) or not all(isinstance(item, str) and item for item in listed):
+            raise ValueError("patterns must be a list of non-empty expressions")
+        labelled = bool(listed)
+        single = None if pattern in (None, "") else pattern
+        # Both given: all are searched. ``patterns`` stays first, so the labels in the hits are the caller's positions.
+        wanted = [*listed, *([single] if single is not None else [])]
+        if labelled:
+            wanted = list(dict.fromkeys(wanted))
+        if not wanted:
             raise ValueError("Give pattern or patterns")
+        if len(wanted) > MAX_PATTERNS:
+            raise ValueError(f"Give at most {MAX_PATTERNS} expressions in pattern and patterns together")
         flags = re.IGNORECASE if ignore_case else 0
-        expressions = [re.compile(item, flags) for item in (patterns if labelled else [pattern])]
+        expressions = [re.compile(item, flags) for item in wanted]
+        path = path or "."
         start = await workspace.authorize(path, "read")
         if not start.exists():
             raise FileNotFoundError(path)
         stop = threading.Event()
         try:
-            return await asyncio.to_thread(_search, workspace, expressions, start, glob, after, stop, labelled)
+            found = await asyncio.to_thread(_search, workspace, expressions, start, glob or "", after or "", stop,
+                                            labelled)
         finally:
             stop.set()  # a cancelled call must not leave the thread searching
+        if labelled and single is not None:
+            found["pattern_merged"] = ("pattern was searched together with patterns; pattern_hits lists every "
+                                       "expression searched")
+        return found
 
     pair = {"type": "array", "items": {"type": "integer"}}
     return [
         Tool("read", "Read a text file in the workspace as numbered lines. ranges reads several spans at once. "
-                     "truncated means a limit cost output; next_offset is where the rest of the file starts.",
+                     "truncated means a limit cost output; next_offset is where the rest of the file starts. "
+                     "Independent read and grep calls can be sent together in one turn.",
              _schema(["path"], path=_string("File path relative to the workspace"),
-                     offset=_integer("First line to read, starting at 1"),
-                     limit=_integer(f"Number of lines, at most {MAX_READ_LINES}"),
+                     offset={**_integer("First line to read, starting at 1; omit when unused"), "default": 1},
+                     limit=_integer(f"Number of lines, at most {MAX_READ_LINES}; omit when unused"),
                      ranges={"type": "array", "items": pair,
-                             "description": f"Up to {MAX_RANGES} [first, last] line pairs, instead of offset and limit"}),
+                             "description": f"Up to {MAX_RANGES} [first, last] line pairs, instead of offset and "
+                                            "limit; omit when unused"}),
              read),
         Tool("grep", "Search file contents with a Python regular expression (pattern), or several in one call "
-                     "(patterns): each hit then reads file:line:[i] text, i being the positions in patterns that "
-                     "matched. A truncated result with next_after has not searched everything: call again with after "
-                     "set to it.",
-             _schema([], pattern=_string("Regular expression"), path=_string("File or directory"),
-                     glob=_string("Only files whose name or path matches, such as *.py"),
-                     ignore_case={"type": "boolean"}, after=_string("next_after of the previous call"),
+                     "(patterns): each hit then reads file:line:[i] text, i being the positions in the searched "
+                     "expressions that matched (patterns, then pattern if both are given). A truncated result with "
+                     "next_after has not searched everything: call again with after set to it. Independent read and "
+                     "grep calls can be sent together in one turn.",
+             _schema([], pattern=_string("Regular expression; omit when unused"),
+                     path={**_string("File or directory; omit for the whole workspace"), "default": "."},
+                     glob=_string("Only files whose name or path matches, such as *.py; omit when unused"),
+                     ignore_case={"type": "boolean", "default": False},
+                     after=_string("next_after of the previous call; omit when unused"),
                      patterns={"type": "array", "items": {"type": "string"},
-                               "description": f"Up to {MAX_PATTERNS} expressions, instead of pattern"}), grep),
+                               "description": f"Up to {MAX_PATTERNS} expressions, instead of or together with pattern; "
+                                              "omit when unused"}), grep),
     ]
 
 
@@ -518,7 +550,8 @@ def command_tool(name: str, description: str, parameters: Mapping[str, Any], bui
 
     contained = sandbox.available and not sandbox.write_roots and not sandbox.network
 
-    async def run(*args: Any, timeout_s: int = 120, **arguments: Any) -> dict[str, Any]:
+    async def run(*args: Any, timeout_s: int | None = DEFAULT_COMMAND_TIMEOUT_S, **arguments: Any) -> dict[str, Any]:
+        timeout_s = timeout_s or DEFAULT_COMMAND_TIMEOUT_S
         command = build(*args, **arguments)
         if access is not None:
             await access.check(Request("run", command.target, contained, network=sandbox.available and sandbox.network,

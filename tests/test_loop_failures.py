@@ -48,13 +48,15 @@ class MisbehavingModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.requests[-1]["tools"], [])
         self.assertEqual(provider.requests[-1]["messages"][-1]["content"], TOOL_LIMIT_NOTICE.format(limit=2))
 
-    async def test_calls_beyond_the_budget_in_one_turn_are_answered_not_run(self):
+    async def test_a_reply_with_many_calls_counts_as_one_round(self):
         ran = []
-        batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "inspect", {}) for n in range(4)])
+        batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "inspect", {}) for n in range(5)])
         provider = ScriptedModel([batch, "final"])
-        result = await Session(provider, [tool(lambda: ran.append(1))], Policy(max_tool_calls=2)).run("go")
-        self.assertEqual(len(ran), 2)
-        self.assertEqual([action["executed"] for action in result.tool_calls], [True, True, False, False])
+        result = await Session(provider, [tool(lambda: ran.append(1))], Policy(max_tool_calls=1)).run("go")
+        self.assertEqual(len(ran), 5)
+        self.assertEqual([action["executed"] for action in result.tool_calls], [True] * 5)
+        self.assertEqual(provider.requests[-1]["tools"], [])
+        self.assertEqual(provider.requests[-1]["messages"][-1]["content"], TOOL_LIMIT_NOTICE.format(limit=1))
 
     async def test_output_budget_ends_the_loop_with_its_own_notice(self):
         provider = ScriptedModel([call(call_id="c1"), "final"])

@@ -1,4 +1,4 @@
-"""Bounding a run: tool calls, time, tokens and money. Watch the events to see what it spent.
+"""Bounding a run: tool rounds, time, tokens and money. Watch the events to see what it spent.
 
     python examples/03_budgets_and_limits.py
 """
@@ -13,7 +13,7 @@ COUNT = Tool("count_words", "Count the words in a text.",
 
 async def main(model, pricing) -> None:
     policy = Policy(
-        max_tool_calls=3,         # at most three tool calls
+        max_tool_calls=3,         # at most three replies with tool calls
         deadline_s=60,            # wall-clock seconds for this run
         max_total_tokens=20_000,  # input + output tokens of all requests
         max_usd=0.05,             # needs the session's pricing (from models.json)
@@ -29,7 +29,7 @@ async def main(model, pricing) -> None:
         result = await events
     # When a limit is reached no further tool runs and the model is asked for its final answer from what it has.
     print(result.text)
-    print(f"tool calls made: {len(result.tool_calls)} (limit {policy.max_tool_calls}); tokens used: {spent}")
+    print(f"tool calls made: {len(result.tool_calls)} (limit {policy.max_tool_calls} rounds); tokens used: {spent}")
 
 
 if __name__ == "__main__":

@@ -130,8 +130,10 @@ class SeveralTests(Directories):
 
     async def test_pattern_arguments_are_checked(self):
         grep = self.tools()["grep"]
-        for arguments in ({}, {"pattern": "a", "patterns": ["b"]}, {"patterns": [""]}, {"patterns": "ab"},
-                          {"patterns": ["a"] * 21}):
+        for arguments in ({}, {"pattern": "", "patterns": []}, {"pattern": None}, {"patterns": [""]},
+                          {"patterns": "ab"}, {"patterns": ""}, {"patterns": [1]},
+                          {"patterns": [str(n) for n in range(21)]},
+                          {"pattern": "new", "patterns": [str(n) for n in range(20)]}):
             with self.assertRaises(ValueError, msg=arguments):
                 await grep(**arguments)
 
@@ -179,21 +181,53 @@ class SeveralTests(Directories):
     async def test_range_arguments_are_checked(self):
         (self.root / "a.txt").write_text("a\n")
         read = self.tools()["read"]
-        for arguments in ({"ranges": []}, {"ranges": [[0, 1]]}, {"ranges": [[2, 1]]}, {"ranges": [[1]]},
-                          {"ranges": [["1", "2"]]}, {"ranges": [[1, 1]], "limit": 1},
-                          {"ranges": [[1, 1]], "offset": 2}):
+        for arguments in ({"ranges": [[0, 1]]}, {"ranges": [[2, 1]]}, {"ranges": [[1]]},
+                          {"ranges": [["1", "2"]]}, {"ranges": ""}, {"ranges": [[1, 1]] * 21}):
             with self.assertRaises(ValueError, msg=arguments):
                 await read("a.txt", **arguments)
+        for arguments in ({"ranges": [[1, 1]], "limit": 1}, {"ranges": [[1, 1]], "offset": 2}):
+            with self.assertRaisesRegex(ValueError, "drop offset and limit.*drop ranges", msg=arguments):
+                await read("a.txt", **arguments)
+
+    async def test_empty_optional_arguments_are_the_same_as_none(self):
+        (self.root / "a.txt").write_text("alpha\nbeta\n")
+        read, grep = self.tools()["read"], self.tools()["grep"]
+        plain = await read("a.txt")
+        for arguments in ({"offset": 1, "limit": 80, "ranges": []}, {"offset": None, "limit": None, "ranges": None},
+                          {"offset": 0, "limit": 0, "ranges": []}):
+            self.assertEqual(await read("a.txt", **arguments), plain, arguments)
+        ranged = await read("a.txt", offset=1, limit=None, ranges=[[2, 2]])
+        self.assertEqual(ranged["ranges"][0]["content"], "2\tbeta")
+        found = await grep("alpha")
+        self.assertEqual(await grep("alpha", path=None, glob=None, ignore_case=None, after=None, patterns=[]), found)
+        self.assertEqual(await grep("alpha", path="", glob="", after=""), found)
+
+    async def test_pattern_and_patterns_are_searched_together(self):
+        (self.root / "a.txt").write_text("A\nB = A\nC\n")
+        grep = self.tools()["grep"]
+        merged = await grep(pattern="A|C", patterns=["B"], glob="*.txt")
+        self.assertEqual(merged["matches"], ["a.txt:1:[1] A", "a.txt:2:[0,1] B = A", "a.txt:3:[1] C"])
+        self.assertEqual([item["pattern"] for item in merged["pattern_hits"]], ["B", "A|C"])
+        self.assertIn("pattern_merged", merged)
+        duplicate = await grep(pattern="A", patterns=["A", "A"])
+        self.assertEqual([item["pattern"] for item in duplicate["pattern_hits"]], ["A"])
+        self.assertNotIn("pattern_merged", await grep(patterns=["A"]))
 
     async def test_a_session_accepts_the_new_parameters(self):
         (self.root / "a.txt").write_text("alpha\nbeta\n")
         model = ScriptedModel([ScriptedReply(calls=[
             ScriptedCall("1", "grep", {"patterns": ["alpha", "beta"]}),
-            ScriptedCall("2", "read", {"path": "a.txt", "ranges": [[2, 2]]})]), "done"])
+            ScriptedCall("2", "read", {"path": "a.txt", "ranges": [[2, 2]]}),
+            ScriptedCall("3", "read", {"path": "a.txt", "offset": 1, "limit": 80, "ranges": []}),
+            ScriptedCall("4", "grep", {"pattern": "alpha|beta = alpha", "patterns": ["beta"], "glob": "*.txt"})]),
+            "done"])
         result = await Session(model, workspace_read_tools(self.root)).run("go")
-        first, second = (json.loads(call["output"]) for call in result.tool_calls)
+        self.assertEqual([call["id"] for call in result.tool_calls], ["1", "2", "3", "4"])
+        first, second, third, fourth = (json.loads(call["output"]) for call in result.tool_calls)
         self.assertEqual(len(first["matches"]), 2)
         self.assertEqual(second["ranges"][0]["content"], "2\tbeta")
+        self.assertEqual(third["content"], "1\talpha\n2\tbeta")
+        self.assertEqual(len(fourth["matches"]), 2)
 
 
 class EffectTests(Directories):
@@ -236,6 +270,10 @@ class SandboxTests(Directories):
         result = await Session(model, tools, Policy()).run("go")
         output = json.loads(result.tool_calls[0]["output"])
         self.assertEqual((output["exit_code"], output["output"].strip(), output["sandboxed"]), (0, "1", True))
+
+    async def test_a_null_timeout_uses_the_default(self):
+        bash = handlers([bash_tool(self.root)])["bash"]
+        self.assertEqual((await bash("echo ok", timeout_s=None))["output"], "ok\n")
 
     async def test_nothing_outside_can_be_read_changed_or_deleted(self):
         program = f"""

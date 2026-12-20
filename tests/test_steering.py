@@ -48,7 +48,7 @@ class Loop(unittest.TestCase):
         # system, prompt, call, result, the user's message, then the per-request budget notice
         self.assertEqual(roles(second), ["system", "user", "assistant", "tool", "user", "user"])
         self.assertEqual(second[4]["content"], "check the length")
-        self.assertIn("Remaining evidence tool calls", second[5]["content"])
+        self.assertIn("Remaining tool rounds", second[5]["content"])
         self.assertNotIn("check the length", json.dumps(model.requests[0]["messages"]))
         self.assertEqual([(m.status, m.turn) for m in steering.messages], [("delivered", 1)])
 

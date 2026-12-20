@@ -108,7 +108,7 @@ class Events(unittest.IsolatedAsyncioTestCase):
         async with session.run("go") as run:
             kinds = [(e.kind, e.data.get("step") or e.data.get("name")) async for e in run]
         progress = [k for k in kinds if k[0] == "progress"]
-        self.assertEqual(progress, [("progress", "async"), ("progress", "sync")])
+        self.assertEqual(sorted(progress), [("progress", "async"), ("progress", "sync")])  # they run together
         self.assertLess(kinds.index(("progress", "sync")), kinds.index(("tool_end", "s")))
 
 

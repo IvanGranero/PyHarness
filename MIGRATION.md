@@ -100,13 +100,18 @@ totals carry it. Budgets do not count these requests as spend.
 `LoopHooks.round_listener` reports calls and results as they happen. If it raises, the turn fails, so catch errors in a
 listener that is only for observation.
 
+**Rounds.** `max_tool_calls`, and `hard_max_calls` of an adaptive budget, now count replies with tool calls, not calls:
+the same number allows more calls. Rely on `conversation_tool_chars`, `max_total_tokens`, `max_usd` and `deadline_s` to
+bound volume. Read-only calls of one reply run at the same time, so their handlers must be safe to run concurrently; give
+a tool that is not another effect, or set `LoopHooks.runs_concurrently`.
+
 ### 5. Verify
 
 With `pyharness.testing.ScriptedModel`, without a real model, test that your application:
 
 1. reads a file longer than one page completely;
 2. does the right thing when `ended_by` is not `"answer"` and `not_run` is not empty
-   (`Policy(max_tool_calls=1)` and a reply with two calls);
+   (for example `AgentRun.finish` while a tool that writes runs, in a reply with two such calls);
 3. handles a cancelled turn that has `interrupted_calls`;
 4. stores usage with `ScriptedReply(..., unknown_requests=1)`;
 5. loads a transcript written by your current version.

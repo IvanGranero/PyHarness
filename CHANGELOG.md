@@ -41,9 +41,16 @@ compatible where possible, but carry no stable-version guarantee yet.
 
 ### Changed
 
+- `max_tool_calls` (and `hard_max_calls`) count tool rounds: a reply with tool calls counts once, however many it holds.
+  Its calls run together, also in a `Session` (before: one at a time), except those of a tool with an effect other than
+  `read`, with a `deadline_s` or needing approval. `LoopHooks.runs_concurrently`. The notices to the model say "rounds".
 - A turn that is cancelled or fails in the middle of a tool round keeps that round: finished calls with their results,
   running ones answered `interrupted` and listed in `Session.interrupted_calls` (before: the whole round was dropped).
 
+- An empty value of an optional argument of the workspace tools (`null`, `0` for `offset`/`limit`, `[]`, `""` where it
+  means nothing) is the same as leaving it out: `read` with `ranges: []` reads with `offset` and `limit`, and
+  `timeout_s: null` uses the default. `grep` with `pattern` and `patterns` searches all of them (at most 20 together)
+  instead of failing. `read_request` gives a host that wraps `read` the same reading of its arguments.
 - `read`'s `truncated` now means a limit cost output. A window that simply ends before the file does, or starts after
   line 1, is no longer `truncated`: use `next_offset`.
 - A tool call skipped by a limit, deadline or finish request is answered `{"status": "not_run", "executed": false,

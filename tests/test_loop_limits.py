@@ -218,5 +218,58 @@ class ToolTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("error", output)
 
 
+class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    """The calls of one reply run together in a Session, except those that may change something."""
+
+    SCHEMA = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": []}
+
+    async def test_read_only_calls_overlap_and_keep_their_order_and_ids(self):
+        started, release = [], asyncio.Event()
+
+        async def look(n):
+            started.append(n)
+            if len(started) == 3:
+                release.set()
+            await asyncio.wait_for(release.wait(), timeout=5)  # returns only if all three are running
+            return f"result {n}"
+
+        batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "look", {"n": n}) for n in (1, 2, 3)])
+        result = await Session(ScriptedModel([batch, "done"]), [Tool("look", "Look.", self.SCHEMA, look)]).run("go")
+        self.assertEqual([(a["id"], a["output"]) for a in result.tool_calls],
+                         [("c1", "result 1"), ("c2", "result 2"), ("c3", "result 3")])
+
+    async def test_a_write_runs_alone_between_the_reads(self):
+        log = []
+
+        async def look(n):
+            log.append(("start", n))
+            await asyncio.sleep(0.02)
+            log.append(("end", n))
+            return "ok"
+
+        tools = [Tool("look", "Look.", self.SCHEMA, look),
+                 Tool("change", "Change.", self.SCHEMA, look, effects=frozenset({"write"}))]
+        batch = ScriptedReply(calls=[ScriptedCall(str(n), name, {"n": n}) for n, name in
+                                     enumerate(("look", "look", "change", "look"))])
+        await Session(ScriptedModel([batch, "done"]), tools, approve=lambda name, arguments: True).run("go")
+        self.assertEqual([kind for kind, _ in log[:4]], ["start", "start", "end", "end"])
+        self.assertEqual(log[4:], [("start", 2), ("end", 2), ("start", 3), ("end", 3)])
+
+    async def test_concurrent_output_stays_within_the_conversation_budget(self):
+        def look(n):
+            return "x" * 300
+
+        batch = ScriptedReply(calls=[ScriptedCall(str(n), "look", {"n": n}) for n in range(6)])
+        policy = Policy(tool_output_chars=400, conversation_tool_chars=700)
+        with self.assertLogs(level="ERROR"):
+            result = await Session(ScriptedModel([batch, "done"]), [Tool("look", "Look.", self.SCHEMA, look)],
+                                   policy).run("go")
+        outputs = [action["output"] for action in result.tool_calls]
+        delivered = sum(len(output) for output in outputs if "budget exhausted" not in output)
+        self.assertLessEqual(delivered, 700)
+        self.assertTrue(any("budget exhausted" in output for output in outputs))
+        self.assertEqual(result.text, "done")
+
+
 if __name__ == "__main__":
     unittest.main()

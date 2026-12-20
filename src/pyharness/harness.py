@@ -209,6 +209,8 @@ class Session:
         if len(self._handlers) != len(self._definitions):
             raise ValueError("Tool names must be unique within a session")
         self._cacheable = frozenset(t.name for t in tools if t.cacheable)
+        # Calls of these run alone, in the order asked: they may change something, or run a conversation of their own.
+        self._exclusive = frozenset(t.name for t in tools if not t.effects <= {"read"} or t.deadline_s is not None)
         self._deadlines = {t.name: t.deadline_s for t in tools if t.deadline_s is not None}
         denied = sorted(t.name for t in tools if t.effects & policy.deny)
         if denied:
@@ -328,6 +330,15 @@ class Session:
 
         steering.listener = keep_steering
         hooks = replace(self.hooks or LoopHooks(), steering=steering)
+        host_concurrent = hooks.runs_concurrently
+
+        def runs_concurrently(name: str) -> bool:
+            # A call that waits for approval runs alone, so the user is asked about one thing at a time.
+            if name in self._exclusive or name in self._approval:
+                return False
+            return host_concurrent is None or host_concurrent(name)
+
+        hooks = replace(hooks, runs_concurrently=runs_concurrently)
         stopped = {"why": ""}  # which of this session's own limits made ``may_dispatch`` refuse
         steering.limit_reason = lambda: stopped["why"]
         if progress is not None:

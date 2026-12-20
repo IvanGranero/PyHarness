@@ -261,7 +261,7 @@ session = Session(client, tools, policy, pricing=m.pricing)   # max_usd needs th
 
 | `Policy` field | Limits, per `run` or `send` (default) |
 | --- | --- |
-| `max_tool_calls` | Tool calls (8). |
+| `max_tool_calls` | Tool rounds: replies with tool calls, however many calls each holds (8). |
 | `deadline_s` | Wall-clock seconds (none). |
 | `max_total_tokens`, `max_usd` | Input plus output tokens; money (none). |
 | `tool_output_chars` | Characters of one tool result (24000). |
@@ -269,6 +269,10 @@ session = Session(client, tools, policy, pricing=m.pricing)   # max_usd needs th
 | `context_window`, `context_fraction` | Stop using tools when a request reaches this share of the window (none, 0.85). |
 | `ask_for` | Effects that need approval (`write`, `exec`, `network`, `destructive`). |
 | `deny` | Effects that are refused outright (none). |
+
+The calls of one reply run together and count as one round, so a model that batches its lookups gets more done within the
+same limit. Calls of a tool with an effect other than `read`, with a `deadline_s` of its own or needing approval run alone,
+in the order asked. `max_tool_calls` does not bound the number of calls: the character, token, money and time limits do.
 
 `max_usd` and `max_total_tokens` also count what a tool spends: sessions it runs, and `pyharness.charge(...)`.
 
@@ -552,7 +556,8 @@ run.finish()                      # on the event loop that runs the turn; True i
 result = await run                # the answer, written from what was found so far
 ```
 
-`finish` ends the tool use the way a limit does: calls already running complete, the rest of a batch is skipped, and the
+`finish` ends the tool use the way a limit does: calls already running complete, calls of the reply not yet started are
+skipped, and the
 model is asked, with no tools, for its final answer from the results so far (`finish("Write the report.")` replaces the
 instruction; the first request counts). A `finish_requested` event is reported. It is for a user pressing Stop when a
 partial answer is wanted; `cancel()` still ends the turn with no answer. From another thread use

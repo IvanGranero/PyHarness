@@ -9,6 +9,9 @@ from pyharness.testing import ScriptedCall, ScriptedReply
 from pyharness.testing import ScriptedModel
 
 
+ONE_AT_A_TIME = LoopHooks(runs_concurrently=lambda name: False)
+
+
 def call(name="inspect", arguments=None, call_id="call-1"):
     return ScriptedReply(calls=[ScriptedCall(call_id, name, arguments or {})])
 
@@ -282,7 +285,7 @@ class CrashTests(unittest.IsolatedAsyncioTestCase):
             return f"result {len(ran)}"
 
         batch = ScriptedReply(calls=[ScriptedCall("c1", "inspect", {}), ScriptedCall("c2", "inspect", {})])
-        session = Session(ScriptedModel([batch, "done"]), [tool(look)], transcript=self.path)
+        session = Session(ScriptedModel([batch, "done"]), [tool(look)], transcript=self.path, hooks=ONE_AT_A_TIME)
         await session.send("go")
         return session, ran
 
@@ -324,7 +327,7 @@ class CrashTests(unittest.IsolatedAsyncioTestCase):
             return f"result {len(ran)}"
 
         batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "inspect", {}) for n in (1, 2, 3)])
-        session = Session(ScriptedModel([batch, "next"]), [tool(look)], transcript=self.path)
+        session = Session(ScriptedModel([batch, "next"]), [tool(look)], transcript=self.path, hooks=ONE_AT_A_TIME)
         run = session.send("go")
         await running.wait()
         run.cancel()
@@ -337,6 +340,34 @@ class CrashTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Session(ScriptedModel([]), [], transcript=self.path).history, session.history)
         await session.send("again")
         self.assertEqual(session.interrupted_calls, [])
+
+    async def test_a_cancelled_concurrent_round_keeps_the_finished_calls(self):
+        finished, both = [], asyncio.Event()
+
+        async def look(n):  # the calls start in no fixed order: the argument says which one stays running
+            if n == 2:
+                await asyncio.Event().wait()
+            return f"result {n}"
+
+        def listen(event):  # "results" means the call is recorded
+            if event["type"] == "results":
+                finished.append(event)
+                if len(finished) == 2:
+                    both.set()
+
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+        batch = ScriptedReply(calls=[ScriptedCall(f"c{n}", "look", {"n": n}) for n in (1, 2, 3)])
+        session = Session(ScriptedModel([batch]), [Tool("look", "Look.", schema, look)], transcript=self.path,
+                          hooks=LoopHooks(round_listener=listen))
+        run = session.send("go")
+        await asyncio.wait_for(both.wait(), timeout=5)
+        run.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run
+        self.assertEqual([call["id"] for call in session.interrupted_calls], ["c2"])
+        contents = [m["content"] for m in session.history if m["role"] == "tool"]
+        self.assertEqual([contents[0], contents[2]], ["result 1", "result 3"])
+        self.assertEqual(Session(ScriptedModel([]), [], transcript=self.path).history, session.history)
 
     async def test_a_call_whose_record_could_not_be_written_is_not_reported_as_run(self):
         ran = []

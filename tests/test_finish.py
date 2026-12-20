@@ -25,7 +25,8 @@ def last_user(model, index):
 
 
 class Finish(unittest.IsolatedAsyncioTestCase):
-    async def start(self, steps, *, policy=Policy(max_tool_calls=10), hooks=None, pricing=None, on_look=None):
+    async def start(self, steps, *, policy=Policy(max_tool_calls=10), hooks=None, pricing=None, on_look=None,
+                    effects=frozenset({"read"})):
         """A session whose ``look`` tool runs ``on_look(run)`` while the turn is running."""
         seen, holder = [], {}
 
@@ -36,7 +37,8 @@ class Finish(unittest.IsolatedAsyncioTestCase):
             return json.dumps({"ok": True})
 
         model = ScriptedModel(steps)
-        session = Session(model, [Tool("look", "Look.", SCHEMA, look)], policy, hooks=hooks, pricing=pricing)
+        session = Session(model, [Tool("look", "Look.", SCHEMA, look, effects=effects)], policy, hooks=hooks,
+                          pricing=pricing, approve=lambda name, arguments: True)
         holder["run"] = session.run("go")
         return holder["run"], model, seen
 
@@ -57,7 +59,9 @@ class Finish(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last_user(model, 1), "Write the report: {x}")
 
     async def test_calls_after_the_first_of_a_batch_are_skipped(self):
-        run, model, seen = await self.start([call(1, 2, 3), "report"], on_look=lambda run: run.finish())
+        # Calls that run alone (here: writes). Read-only calls of one reply are all running already.
+        run, model, seen = await self.start([call(1, 2, 3), "report"], on_look=lambda run: run.finish(),
+                                            effects=frozenset({"write"}))
         result = await run
         self.assertEqual((result.text, len(seen)), ("report", 1))
         self.assertEqual([a["executed"] for a in result.tool_calls], [True, False, False])
@@ -159,7 +163,7 @@ class Reasons(unittest.IsolatedAsyncioTestCase):
                               hooks=LoopHooks(finish_notice=bad))
             with self.assertLogs("pyharness.tool_loop", level="ERROR"):
                 self.assertEqual((await session.run("go")).text, "report")
-            self.assertIn("budget of 1 tool calls", last_user(model, 1))
+            self.assertIn("budget of 1 tool rounds", last_user(model, 1))
 
     async def test_the_loop_alone_passes_finish_to_the_function(self):
         steering = Steering()
@@ -203,14 +207,23 @@ class EndedBy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.ended_by, result.not_run, result.answer_recovered), ("answer", [], ""))
 
     async def test_skipped_calls_are_named_to_the_model_and_the_host(self):
-        result, model = await self.turn([call(1, 2, 3), "report"], Policy(max_tool_calls=1))
-        self.assertEqual(result.ended_by, "tool_calls")
+        holder = {}
+
+        def look():
+            holder["run"].finish()
+            return "x"
+
+        model = ScriptedModel([call(1, 2, 3), "report"])
+        tool = Tool("look", "Look.", SCHEMA, look, effects=frozenset({"write"}))
+        holder["run"] = Session(model, [tool], approve=lambda name, arguments: True).run("go")
+        result = await holder["run"]
+        self.assertEqual(result.ended_by, "finish")
         self.assertEqual([(item["id"], item["reason"]) for item in result.not_run],
-                         [("c2", "tool_calls"), ("c3", "tool_calls")])
+                         [("c2", "finish"), ("c3", "finish")])
         answers = [m for m in model.requests[1]["messages"] if m["role"] == "tool"]
         self.assertEqual([m["tool_call_id"] for m in answers], ["c1", "c2", "c3"])
         self.assertEqual(json.loads(answers[2]["content"]),
-                         {"status": "not_run", "executed": False, "reason": "tool_calls"})
+                         {"status": "not_run", "executed": False, "reason": "finish"})
 
     async def test_each_reason_reaches_the_host(self):
         big = {"input_tokens": 1_000_000, "output_tokens": 0}
