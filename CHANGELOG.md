@@ -46,6 +46,8 @@ compatible where possible, but carry no stable-version guarantee yet.
   `read`, with a `deadline_s` or needing approval. `LoopHooks.runs_concurrently`. The notices to the model say "rounds".
 - A turn that is cancelled or fails in the middle of a tool round keeps that round: finished calls with their results,
   running ones answered `interrupted` and listed in `Session.interrupted_calls` (before: the whole round was dropped).
+- `AgentRun.cancel()` is safe from any thread (before: from a worker thread the cancellation was not noticed until
+  something else woke the loop, so the turn could hang).
 
 - An empty value of an optional argument of the workspace tools (`null`, `0` for `offset`/`limit`, `[]`, `""` where it
   means nothing) is the same as leaving it out: `read` with `ranges: []` reads with `offset` and `limit`, and

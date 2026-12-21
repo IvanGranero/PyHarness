@@ -90,6 +90,27 @@ class Finish(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await run
 
+    async def test_cancel_from_another_thread_wakes_the_loop(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+
+        def look():
+            started.set()
+            release.wait(5)
+            return json.dumps({"ok": True})
+
+        model = ScriptedModel([call(1), "unused"])
+        session = Session(model, [Tool("look", "Look.", SCHEMA, look, effects=frozenset({"read"}))],
+                          Policy(max_tool_calls=10), approve=lambda name, arguments: True)
+        run = session.run("go")
+        await asyncio.to_thread(started.wait, 5)
+        thread = threading.Thread(target=run.cancel)
+        thread.start()
+        thread.join()
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 5)
+
     async def test_a_run_without_steering_cannot_be_finished(self):
         from pyharness.events import AgentRun
 

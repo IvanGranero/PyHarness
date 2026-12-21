@@ -122,7 +122,13 @@ class AgentRun:
         self._changed.set()
 
     def cancel(self) -> None:
-        self._task.cancel()
+        """End the turn without an answer. Safe from any thread: off the run's loop thread the request is handed to the
+        loop, which a bare ``Task.cancel`` would not wake."""
+        if threading.get_ident() == self._thread:
+            self._task.cancel()
+        else:
+            with suppress(RuntimeError):  # the loop is closed: the turn is over
+                self._loop.call_soon_threadsafe(self._task.cancel)
 
     def done(self) -> bool:
         return self._task.done()
