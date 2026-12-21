@@ -53,6 +53,10 @@ compatible where possible, but carry no stable-version guarantee yet.
   means nothing) is the same as leaving it out: `read` with `ranges: []` reads with `offset` and `limit`, and
   `timeout_s: null` uses the default. `grep` with `pattern` and `patterns` searches all of them (at most 20 together)
   instead of failing. `read_request` gives a host that wraps `read` the same reading of its arguments.
+- `read` with non-empty `ranges` reads the ranges and ignores `offset` and `limit` next to them instead of failing
+  (models send the schema default `offset: 1` and `limit: 1` along with `ranges`). The result names the ignored
+  arguments that would have changed a plain read in `ignored`; `read_request` returns `(1, None, ranges)` for such a call.
+  The `read` schema no longer shows `"default": 1` for `offset`. Invalid ranges are still refused.
 - `read`'s `truncated` now means a limit cost output. A window that simply ends before the file does, or starts after
   line 1, is no longer `truncated`: use `next_offset`.
 - A tool call skipped by a limit, deadline or finish request is answered `{"status": "not_run", "executed": false,

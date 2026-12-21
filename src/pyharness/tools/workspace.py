@@ -315,16 +315,20 @@ def _check_ranges(ranges: Any) -> list[tuple[int, int]]:
 def read_request(offset: int | None = None, limit: int | None = None,
                  ranges: list[list[int]] | None = None) -> tuple[int, int | None, list[tuple[int, int]] | None]:
     """``(offset, limit, ranges)`` of a ``read`` call as the tool understands it. Models fill optional arguments with
-    empty values, so an empty one is the same as none: ``None``, ``0`` or ``[]``. A host that wraps ``read`` (to limit
-    what it may see) has to decide on these values, not on the raw arguments."""
+    empty values, so an empty one is the same as none: ``None``, ``0`` or ``[]``. Non-empty ``ranges`` win: ``offset``
+    and ``limit`` next to them are ignored (the result names them), so the values returned are ``1`` and ``None``.
+    A host that wraps ``read`` (to limit what it may see) has to decide on these values, not on the raw arguments."""
     offset = offset or 1
     limit = limit or None
     if ranges is None or (isinstance(ranges, (list, tuple)) and not ranges):
         return offset, limit, None
-    if offset != 1 or limit is not None:
-        raise ValueError("Give ranges or offset and limit, not both: drop offset and limit to read the ranges, "
-                         "or drop ranges to read from offset")
     return 1, None, _check_ranges(ranges)
+
+
+def _ignored(offset: int | None, limit: int | None) -> list[str]:
+    """The arguments of a ``read`` with ranges that would have changed a plain read: not the schema default or an empty one."""
+    return [name for name, value, unused in (("offset", offset, (None, 0, 1)), ("limit", limit, (None, 0)))
+            if value not in unused]
 
 
 def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> list[Tool]:
@@ -356,10 +360,13 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
 
     async def read(path: str, offset: int | None = 1, limit: int | None = None,
                    ranges: list[list[int]] | None = None) -> dict[str, Any]:
+        asked_offset, asked_limit = offset, limit
         offset, limit, windows = read_request(offset, limit, ranges)
         target = await workspace.authorize(path, "read")
         if windows is not None:
-            return await asyncio.to_thread(read_ranges, target, path, windows)
+            result = await asyncio.to_thread(read_ranges, target, path, windows)
+            ignored = _ignored(asked_offset, asked_limit)
+            return {**result, "ignored": ignored} if ignored else result
         return await asyncio.to_thread(read_lines, target, path, offset, limit)
 
     async def grep(pattern: str | None = None, path: str | None = ".", glob: str | None = "",
@@ -397,15 +404,15 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
 
     pair = {"type": "array", "items": {"type": "integer"}}
     return [
-        Tool("read", "Read a text file in the workspace as numbered lines. ranges reads several spans at once. "
-                     "truncated means a limit cost output; next_offset is where the rest of the file starts. "
+        Tool("read", "Read a text file in the workspace as numbered lines. ranges reads several spans at once, and offset and limit are then "
+                     "ignored (ignored names those that were). truncated means a limit cost output; next_offset is where the rest of the file starts. "
                      "Independent read and grep calls can be sent together in one turn.",
              _schema(["path"], path=_string("File path relative to the workspace"),
-                     offset={**_integer("First line to read, starting at 1; omit when unused"), "default": 1},
+                     offset=_integer("First line to read, starting at 1; omit when unused"),
                      limit=_integer(f"Number of lines, at most {MAX_READ_LINES}; omit when unused"),
                      ranges={"type": "array", "items": pair,
                              "description": f"Up to {MAX_RANGES} [first, last] line pairs, instead of offset and "
-                                            "limit; omit when unused"}),
+                                            "limit (they are ignored when ranges is given); omit when unused"}),
              read),
         Tool("grep", "Search file contents with a Python regular expression (pattern), or several in one call "
                      "(patterns): each hit then reads file:line:[i] text, i being the positions in the searched "

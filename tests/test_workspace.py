@@ -185,9 +185,25 @@ class SeveralTests(Directories):
                           {"ranges": [["1", "2"]]}, {"ranges": ""}, {"ranges": [[1, 1]] * 21}):
             with self.assertRaises(ValueError, msg=arguments):
                 await read("a.txt", **arguments)
-        for arguments in ({"ranges": [[1, 1]], "limit": 1}, {"ranges": [[1, 1]], "offset": 2}):
-            with self.assertRaisesRegex(ValueError, "drop offset and limit.*drop ranges", msg=arguments):
-                await read("a.txt", **arguments)
+
+    async def test_ranges_win_over_offset_and_limit(self):
+        (self.root / "a.txt").write_text("alpha\nbeta\ngamma\n")
+        read = self.tools()["read"]
+        for arguments, ignored in (({"offset": 1, "limit": 1}, ["limit"]), ({"limit": 1}, ["limit"]),
+                                   ({"offset": 2}, ["offset"]), ({"offset": 440, "limit": 250}, ["offset", "limit"]),
+                                   ({"offset": 1, "limit": None}, None), ({"offset": 0, "limit": 0}, None), ({}, None)):
+            result = await read("a.txt", ranges=[[2, 3]], **arguments)
+            self.assertEqual(result["ranges"][0]["content"], "2\tbeta\n3\tgamma", arguments)
+            self.assertEqual(result.get("ignored"), ignored, arguments)
+        alone = await read("a.txt", limit=1)
+        self.assertEqual(alone["content"], "1\talpha")
+        self.assertNotIn("ignored", alone)
+        with self.assertRaises(ValueError):
+            await read("a.txt", offset=1, limit=1, ranges=[[3, 2]])
+
+    def test_the_read_schema_does_not_show_a_default_offset(self):
+        tool = next(tool for tool in workspace_read_tools(self.root) if tool.name == "read")
+        self.assertNotIn("default", tool.parameters["properties"]["offset"])
 
     async def test_empty_optional_arguments_are_the_same_as_none(self):
         (self.root / "a.txt").write_text("alpha\nbeta\n")
@@ -219,15 +235,17 @@ class SeveralTests(Directories):
             ScriptedCall("1", "grep", {"patterns": ["alpha", "beta"]}),
             ScriptedCall("2", "read", {"path": "a.txt", "ranges": [[2, 2]]}),
             ScriptedCall("3", "read", {"path": "a.txt", "offset": 1, "limit": 80, "ranges": []}),
-            ScriptedCall("4", "grep", {"pattern": "alpha|beta = alpha", "patterns": ["beta"], "glob": "*.txt"})]),
+            ScriptedCall("4", "grep", {"pattern": "alpha|beta = alpha", "patterns": ["beta"], "glob": "*.txt"}),
+            ScriptedCall("5", "read", {"path": "a.txt", "offset": 1, "limit": 1, "ranges": [[2, 2]]})]),
             "done"])
         result = await Session(model, workspace_read_tools(self.root)).run("go")
-        self.assertEqual([call["id"] for call in result.tool_calls], ["1", "2", "3", "4"])
-        first, second, third, fourth = (json.loads(call["output"]) for call in result.tool_calls)
+        self.assertEqual([call["id"] for call in result.tool_calls], ["1", "2", "3", "4", "5"])
+        first, second, third, fourth, fifth = (json.loads(call["output"]) for call in result.tool_calls)
         self.assertEqual(len(first["matches"]), 2)
         self.assertEqual(second["ranges"][0]["content"], "2\tbeta")
         self.assertEqual(third["content"], "1\talpha\n2\tbeta")
         self.assertEqual(len(fourth["matches"]), 2)
+        self.assertEqual((fifth["ranges"][0]["content"], fifth["ignored"]), ("2\tbeta", ["limit"]))
 
 
 class EffectTests(Directories):
