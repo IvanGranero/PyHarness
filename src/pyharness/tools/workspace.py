@@ -404,21 +404,27 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
 
     pair = {"type": "array", "items": {"type": "integer"}}
     return [
-        Tool("read", "Read a text file in the workspace as numbered lines. ranges reads several spans at once, and offset and limit are then "
-                     "ignored (ignored names those that were). truncated means a limit cost output; next_offset is where the rest of the file starts. "
+        Tool("read", f"Read a text file in the workspace as numbered lines (line number, tab, text). One span: offset "
+                     "and limit. Several spans in one call: ranges alone; "
+                     "offset and limit next to it are ignored and named in ignored. total_lines is the length of the file. "
+                     "truncated means a limit cost output: truncated_by says which (limit, result_chars, or line_chars "
+                     f"for a line cut at {MAX_LINE_CHARS} characters), and a window with status not_read did not fit in "
+                     f"the {MAX_RESULT_CHARS}-character result at all. next_offset is where the rest of the file starts. "
                      "Independent read and grep calls can be sent together in one turn.",
              _schema(["path"], path=_string("File path relative to the workspace"),
                      offset=_integer("First line to read, starting at 1; omit when unused"),
-                     limit=_integer(f"Number of lines, at most {MAX_READ_LINES}; omit when unused"),
+                     limit=_integer(f"Number of lines, at most {MAX_READ_LINES}, which is also what you get without it; omit when unused"),
                      ranges={"type": "array", "items": pair,
                              "description": f"Up to {MAX_RANGES} [first, last] line pairs, instead of offset and "
                                             "limit (they are ignored when ranges is given); omit when unused"}),
              read),
         Tool("grep", "Search file contents with a Python regular expression (pattern), or several in one call "
-                     "(patterns): each hit then reads file:line:[i] text, i being the positions in the searched "
-                     "expressions that matched (patterns, then pattern if both are given). A truncated result with "
-                     "next_after has not searched everything: call again with after set to it. Independent read and "
-                     "grep calls can be sent together in one turn.",
+                     "(patterns); both given are all searched. Hits read file:line:text, or file:line:[i] text with "
+                     "patterns, i being the positions in the searched expressions that matched (patterns, then pattern if "
+                     f"both are given). A line is shown up to {MAX_MATCH_CHARS} characters. A page holds at most "
+                     f"{MAX_MATCHES} matches and {MAX_RESULT_CHARS} characters, and a search stops after about "
+                     f"{GREP_TIME_S:g} seconds: a truncated result with next_after has not searched everything, so call "
+                     "again with after set to it. Independent read and grep calls can be sent together in one turn.",
              _schema([], pattern=_string("Regular expression; omit when unused"),
                      path={**_string("File or directory; omit for the whole workspace"), "default": "."},
                      glob=_string("Only files whose name or path matches, such as *.py; omit when unused"),
@@ -652,10 +658,11 @@ def _file_write_tools(workspace: Workspace) -> list[Tool]:
 
     writes = frozenset({"write"})
     return [
-        Tool("write", "Create or replace a UTF-8 text file in the workspace.",
+        Tool("write", "Create or replace a UTF-8 text file in the workspace; missing directories are created.",
              _schema(["path", "content"], path=_string("File path"), content=_string("Complete new content")),
              write, effects=writes),
-        Tool("edit", "Replace exact text in a file. The text must occur once unless replace_all is true.",
+        Tool("edit", "Replace exact text in a file; the file keeps its line endings. The text must occur once unless replace_all is true; "
+                    "replacements is how many were made.",
              _schema(["path", "old", "new"], path=_string("File path"), old=_string("Exact text to replace"),
                      new=_string("Replacement"), replace_all={"type": "boolean"}), edit, effects=writes),
     ]

@@ -201,6 +201,16 @@ class SeveralTests(Directories):
         with self.assertRaises(ValueError):
             await read("a.txt", offset=1, limit=1, ranges=[[3, 2]])
 
+    def test_descriptions_state_the_limits_the_tools_enforce(self):
+        from pyharness.tools import workspace as module
+        descriptions = {tool.name: tool.description for tool in workspace_read_tools(self.root)}
+        for text in (module.MAX_RESULT_CHARS, module.MAX_LINE_CHARS):
+            self.assertIn(str(text), descriptions["read"])
+        for text in (module.MAX_MATCHES, module.MAX_MATCH_CHARS, module.MAX_RESULT_CHARS, int(module.GREP_TIME_S)):
+            self.assertIn(str(text), descriptions["grep"])
+        for name in ("ignored", "truncated_by", "next_offset", "total_lines"):
+            self.assertIn(name, descriptions["read"])
+
     def test_the_read_schema_does_not_show_a_default_offset(self):
         tool = next(tool for tool in workspace_read_tools(self.root) if tool.name == "read")
         self.assertNotIn("default", tool.parameters["properties"]["offset"])
