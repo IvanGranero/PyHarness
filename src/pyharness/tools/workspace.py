@@ -46,7 +46,7 @@ from pyharness.access import Access, Request
 from pyharness.harness import Tool
 from pyharness.sandbox import Sandbox
 
-__all__ = ["Command", "Workspace", "bash_tool", "command_tool", "read_request", "workspace_read_tools",
+__all__ = ["Command", "Workspace", "bash_tool", "command_tool", "range_adjustments", "read_request", "workspace_read_tools",
            "workspace_tools", "workspace_write_tools"]
 
 MAX_READ_LINES = 2000
@@ -191,10 +191,25 @@ def _walk_key(name: str) -> list[tuple[int, str]]:
     return [(1, directory) for directory in directories] + [(0, filename)]
 
 
+def _first_then_rest(files: Iterator[tuple[Path, Path]], suffixes: tuple[str, ...]) -> Iterator[tuple[Path, Path]]:
+    """The files whose name ends with one of ``suffixes``, then the others, each group in the given order."""
+    others = []
+    for item in files:
+        if item[0].name.lower().endswith(suffixes):
+            yield item
+        else:
+            others.append(item)
+    yield from others
+
+
 def _search(workspace: Workspace, expressions: Sequence[re.Pattern[str]], start: Path, glob: str, after: str,
-            stop: threading.Event, labelled: bool) -> dict[str, Any]:
+            stop: threading.Event, labelled: bool, search_first: tuple[str, ...] = ()) -> dict[str, Any]:
     """The matching lines. With ``labelled`` each hit says which of ``expressions`` matched it and the result counts
-    the hits of every one."""
+    the hits of every one. Files ending in ``search_first`` come before all others; a result that stopped early then says
+    in ``search_first_done`` whether all of those were searched."""
+    def order(name: str) -> tuple[bool, list[tuple[int, str]]]:
+        return bool(search_first) and not name.lower().endswith(search_first), _walk_key(name)
+
     resume_file, resume_line = "", 0
     if after:
         resume_file, separator, number = after.rpartition(":")
@@ -219,11 +234,13 @@ def _search(workspace: Workspace, expressions: Sequence[re.Pattern[str]], start:
         return {"matches": matches, **counts, **more}
 
     def partial(name: str, done: int, reason: str) -> dict[str, Any]:
-        return result(truncated=True, truncated_by=[reason], next_after=f"{name}:{done}")
+        first_done = {"search_first_done": order(name)[0]} if search_first and start.is_dir() else {}
+        return result(truncated=True, truncated_by=[reason], next_after=f"{name}:{done}", **first_done)
 
-    for file, resolved in workspace.files(start):
+    files = workspace.files(start)
+    for file, resolved in _first_then_rest(files, search_first) if search_first else files:
         name = workspace.relative(file)
-        if resume_file and _walk_key(name) < _walk_key(resume_file):
+        if resume_file and order(name) < order(resume_file):
             continue
         if glob and not (fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(file.name, glob)):
             continue
@@ -302,27 +319,44 @@ def _window_result(first: int, last: int, lines: Sequence[tuple[str, bool]], tot
     return window, used
 
 
+def _no_pair(pair: Any) -> bool:
+    """An empty entry of ``ranges``, which models send as a filler."""
+    return pair is None or (isinstance(pair, (list, tuple)) and (not pair or list(pair) == [0, 0]))
+
+
 def _check_ranges(ranges: Any) -> list[tuple[int, int]]:
+    """The spans asked for: empty entries are left out and a reversed pair is read as the span it names."""
     if not isinstance(ranges, (list, tuple)) or not 1 <= len(ranges) <= MAX_RANGES:
         raise ValueError(f"ranges must be a list of 1 to {MAX_RANGES} [first, last] line pairs")
-    for pair in ranges:
+    pairs = [pair for pair in ranges if not _no_pair(pair)]
+    for pair in pairs:
         if not (isinstance(pair, (list, tuple)) and len(pair) == 2 and all(type(number) is int for number in pair)
-                and 1 <= pair[0] <= pair[1]):
-            raise ValueError(f"ranges: {pair!r} is not a [first, last] pair with 1 <= first <= last")
-    return [(first, last) for first, last in ranges]
+                and min(pair) >= 1):
+            raise ValueError(f"ranges: {pair!r} is not a [first, last] pair of line numbers from 1")
+    return [(min(pair), max(pair)) for pair in pairs]
+
+
+def range_adjustments(ranges: Any) -> list[str]:
+    """What ``read_request`` changed in non-empty ``ranges``, as ``read`` reports it in ``adjusted``."""
+    empty = sum(map(_no_pair, ranges))
+    return [*([f"{empty} empty pair(s) left out"] if empty else []),
+            *(f"[{pair[0]}, {pair[1]}] read as [{pair[1]}, {pair[0]}]" for pair in ranges
+              if not _no_pair(pair) and pair[0] > pair[1])]
 
 
 def read_request(offset: int | None = None, limit: int | None = None,
                  ranges: list[list[int]] | None = None) -> tuple[int, int | None, list[tuple[int, int]] | None]:
     """``(offset, limit, ranges)`` of a ``read`` call as the tool understands it. Models fill optional arguments with
     empty values, so an empty one is the same as none: ``None``, ``0`` or ``[]``. Non-empty ``ranges`` win: ``offset``
-    and ``limit`` next to them are ignored (the result names them), so the values returned are ``1`` and ``None``.
+    and ``limit`` next to them are ignored (the result names them), so the values returned are ``1`` and ``None``. Empty
+    pairs in ``ranges`` are left out and reversed ones turned round (the result says so in ``adjusted``).
     A host that wraps ``read`` (to limit what it may see) has to decide on these values, not on the raw arguments."""
     offset = offset or 1
     limit = limit or None
     if ranges is None or (isinstance(ranges, (list, tuple)) and not ranges):
         return offset, limit, None
-    return 1, None, _check_ranges(ranges)
+    windows = _check_ranges(ranges)
+    return (1, None, windows) if windows else (offset, limit, None)
 
 
 def _ignored(offset: int | None, limit: int | None) -> list[str]:
@@ -331,9 +365,13 @@ def _ignored(offset: int | None, limit: int | None) -> list[str]:
             if value not in unused]
 
 
-def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> list[Tool]:
-    """``read`` and ``grep`` for an agent that must search files without running commands."""
+def workspace_read_tools(root: str | Path, *, access: Access | None = None,
+                         search_first: Sequence[str] = ()) -> list[Tool]:
+    """``read`` and ``grep`` for an agent that must search files without running commands. ``search_first``: file name
+    endings (``.c``) that ``grep`` searches before every other file, so that a search the time limit stops in a large
+    tree with logs and generated data has seen the files that matter."""
     workspace = Workspace(root, access)
+    first_suffixes = tuple(suffix.lower() for suffix in search_first)
 
     def read_lines(target: Path, path: str, offset: int, limit: int | None) -> dict[str, Any]:
         first = max(1, offset)
@@ -365,8 +403,8 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
         target = await workspace.authorize(path, "read")
         if windows is not None:
             result = await asyncio.to_thread(read_ranges, target, path, windows)
-            ignored = _ignored(asked_offset, asked_limit)
-            return {**result, "ignored": ignored} if ignored else result
+            ignored, adjusted = _ignored(asked_offset, asked_limit), range_adjustments(ranges)
+            return {**result, **({"ignored": ignored} if ignored else {}), **({"adjusted": adjusted} if adjusted else {})}
         return await asyncio.to_thread(read_lines, target, path, offset, limit)
 
     async def grep(pattern: str | None = None, path: str | None = ".", glob: str | None = "",
@@ -394,7 +432,7 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
         stop = threading.Event()
         try:
             found = await asyncio.to_thread(_search, workspace, expressions, start, glob or "", after or "", stop,
-                                            labelled)
+                                            labelled, first_suffixes)
         finally:
             stop.set()  # a cancelled call must not leave the thread searching
         if labelled and single is not None:
@@ -402,6 +440,8 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
                                        "expression searched")
         return found
 
+    order_note = (f"Files ending in {', '.join(first_suffixes)} are searched before all others; when a search stops early, "
+                  "search_first_done says whether all of those were searched. " if first_suffixes else "")
     pair = {"type": "array", "items": {"type": "integer"}}
     return [
         Tool("read", f"Read a text file in the workspace as numbered lines (line number, tab, text). One span: offset "
@@ -424,7 +464,7 @@ def workspace_read_tools(root: str | Path, *, access: Access | None = None) -> l
                      f"both are given). A line is shown up to {MAX_MATCH_CHARS} characters. A page holds at most "
                      f"{MAX_MATCHES} matches and {MAX_RESULT_CHARS} characters, and a search stops after about "
                      f"{GREP_TIME_S:g} seconds: a truncated result with next_after has not searched everything, so call "
-                     "again with after set to it. Independent read and grep calls can be sent together in one turn.",
+                     f"again with after set to it. {order_note}Independent read and grep calls can be sent together in one turn.",
              _schema([], pattern=_string("Regular expression; omit when unused"),
                      path={**_string("File or directory; omit for the whole workspace"), "default": "."},
                      glob=_string("Only files whose name or path matches, such as *.py; omit when unused"),

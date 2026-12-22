@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -181,10 +182,45 @@ class SeveralTests(Directories):
     async def test_range_arguments_are_checked(self):
         (self.root / "a.txt").write_text("a\n")
         read = self.tools()["read"]
-        for arguments in ({"ranges": [[0, 1]]}, {"ranges": [[2, 1]]}, {"ranges": [[1]]},
+        for arguments in ({"ranges": [[0, 1]]}, {"ranges": [[0, 2]]}, {"ranges": [[1]]},
                           {"ranges": [["1", "2"]]}, {"ranges": ""}, {"ranges": [[1, 1]] * 21}):
             with self.assertRaises(ValueError, msg=arguments):
                 await read("a.txt", **arguments)
+
+    async def test_empty_and_reversed_ranges_are_read_and_named(self):
+        (self.root / "a.txt").write_text("alpha\nbeta\ngamma\n")
+        read = handlers(workspace_read_tools(self.root))["read"]
+        result = await read("a.txt", ranges=[[], [3, 2], [0, 0], [1, 1]])
+        self.assertEqual([window["content"] for window in result["ranges"]], ["2\tbeta\n3\tgamma", "1\talpha"])
+        self.assertEqual(result["adjusted"], ["2 empty pair(s) left out", "[3, 2] read as [2, 3]"])
+        self.assertNotIn("adjusted", await read("a.txt", ranges=[[2, 3]]))
+        self.assertEqual((await read("a.txt", offset=2, limit=1, ranges=[[]]))["content"], "2\tbeta")
+        self.assertEqual(workspace.read_request(2, 1, [[]]), (2, 1, None))
+        self.assertEqual(workspace.read_request(None, None, [[9, 4]]), (1, None, [(4, 9)]))
+
+    async def test_search_first_finds_the_same_lines_with_the_chosen_files_in_front(self):
+        for name in ("a/log.txt", "a/x.c", "b/y.H", "b/z.xml", "c/w.c", "top.txt"):
+            (self.root / name).parent.mkdir(exist_ok=True)
+            (self.root / name).write_text("hit 1\nno\nhit 2\n")
+        plain, first = (handlers(workspace_read_tools(self.root, search_first=chosen))["grep"] for chosen in ((), (".c", ".h")))
+        wanted = (await plain("hit"))["matches"]
+        found = (await first("hit"))["matches"]
+        self.assertEqual(sorted(found), sorted(wanted))
+        self.assertEqual([line.split(":")[0] for line in found[::2]],
+                         ["a/x.c", "b/y.H", "c/w.c", "top.txt", "a/log.txt", "b/z.xml"])
+        for page_size in (1, 2, 3, 5):  # every way of cutting the search into pages gives the same lines
+            with mock.patch.object(workspace, "MAX_MATCHES", page_size):
+                paged, after, done = [], "", []
+                while True:
+                    page = await first("hit", after=after)
+                    paged += page["matches"]
+                    if not page["truncated"]:
+                        break
+                    after = page["next_after"]
+                    done.append((page["search_first_done"], len(paged) >= 6))
+            self.assertEqual(paged, found, page_size)
+            self.assertTrue(all(said == true for said, true in done), done)
+            self.assertNotIn("search_first_done", page)
 
     async def test_ranges_win_over_offset_and_limit(self):
         (self.root / "a.txt").write_text("alpha\nbeta\ngamma\n")
@@ -199,7 +235,7 @@ class SeveralTests(Directories):
         self.assertEqual(alone["content"], "1\talpha")
         self.assertNotIn("ignored", alone)
         with self.assertRaises(ValueError):
-            await read("a.txt", offset=1, limit=1, ranges=[[3, 2]])
+            await read("a.txt", offset=1, limit=1, ranges=[[3, -2]])
 
     def test_descriptions_state_the_limits_the_tools_enforce(self):
         from pyharness.tools import workspace as module
@@ -304,22 +340,36 @@ class SandboxTests(Directories):
         self.assertEqual((await bash("echo ok", timeout_s=None))["output"], "ok\n")
 
     async def test_nothing_outside_can_be_read_changed_or_deleted(self):
+        home_file = tempfile.NamedTemporaryFile("w", dir=Path.home(), prefix=".pyharness-test-")
+        self.addCleanup(home_file.close)
+        home_file.write("home\n")
+        home_file.flush()
         program = f"""
 import os, socket
 for action in (lambda: os.remove({str(self.outside / 'victim')!r}),
                lambda: open({str(self.root / 'a.c')!r}, 'w').close(),
                lambda: open({str(self.outside / 'victim')!r}).read(),
-               lambda: os.listdir({str(Path.home())!r}),
+               lambda: open({home_file.name!r}).read(),
                lambda: socket.create_connection(("1.1.1.1", 53), timeout=2)):
     try:
         action(); print("ALLOWED")
     except OSError:
         print("blocked")
 open("/tmp/scratch", "w").write("x"); print("tmp")
+try:
+    print("HOME", *os.listdir({str(Path.home())!r}))
+except OSError:
+    print("HOME")
 """
         with mock.patch.dict(os.environ, {"PYHARNESS_TEST_SECRET": "s3cret"}):
             result = await self.run_command(f"python3 - <<'EOF'\n{program}\nEOF\nenv")
         self.assertEqual(result["output"].split()[:6], ["blocked"] * 5 + ["tmp"], result)
+        # The home directory may show the way down to what is mounted (this interpreter), and nothing else.
+        listed = next(line for line in result["output"].splitlines() if line.startswith("HOME")).split()[1:]
+        home = Path.home()
+        ways = {path.relative_to(home).parts[0] for path in map(Path, (sys.prefix, sys.base_prefix, sys.executable))
+                if home in path.parents}
+        self.assertLessEqual(set(listed), ways)
         self.assertNotIn("s3cret", result["output"])
         self.assertEqual((self.root / "a.c").read_text(), "keep\n")
         self.assertEqual((self.outside / "victim").read_text(), "victim\n")

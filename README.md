@@ -355,6 +355,9 @@ matched, and `pattern_hits` counts them for this page only.
 `matches`, `chars` or `time` for `grep`, which continues with `after=next_after`. A `read` window that simply ends before
 the file does is not truncated: `next_offset` is where the rest starts. `grep` counts matched lines it shortened in
 `lines_cut`.
+Empty pairs in `ranges` are left out and reversed ones turned round; `adjusted` names both. In a large tree with logs and
+generated data, `workspace_read_tools(root, search_first=(".c", ".h"))` makes `grep` search those files before all others,
+and a search that stops early says in `search_first_done` whether it got through them.
 `edit` replaces exact text. Paths are resolved (`..` and symlinks included) and anything outside `root` is refused unless
 your `Access` allows it.
 
