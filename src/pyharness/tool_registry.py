@@ -28,6 +28,15 @@ from pyharness.runtime import CallBinder
 ToolDefinition = dict[str, Any]
 Guard = Callable[[str, Mapping[str, Any]], None]  # raises ValueError to refuse a call
 TRUNCATED_OUTPUT = '{"truncated":true}'
+# What a call gets when the conversation's tool-output budget has no room left for its result (the rest of a round that
+# crossed the budget). A fixed marker, not an error: the call ran, its result was not shown. One marker per such call is the
+# most the budget is ever exceeded by.
+BUDGET_USED_OUTPUT = ('{"truncated":true,"hint":"the conversation tool-output budget is used up: '
+                      'answer with the evidence you have"}')
+# A call that found the budget used up before it started was not run: the same answer the tool loop gives a skipped call.
+NOT_RUN_OUTPUT = ('{"status":"not_run","executed":false,"reason":"output","hint":"the conversation tool-output budget '
+                  'is used up: answer with the evidence you have"}')
+CUT_HINT = "cut to fit the output limit: narrow the request (a smaller path, glob, range or name)"
 
 
 class RetrievalLedger:
@@ -195,8 +204,9 @@ class ToolRegistry:
         with self._conversation_lock:
             limit = self._strict_remaining(key)
             if limit < len(TRUNCATED_OUTPUT):
-                raise ValueError("Tool-output character budget exhausted")
-            bounded = output if len(output) <= limit else self._hard_bounded(output, limit)
+                bounded = BUDGET_USED_OUTPUT  # never an error: an error here made the error output raise as well
+            else:
+                bounded = output if len(output) <= limit else self._hard_bounded(output, limit)
             if key is not None:
                 session_keys = self._session_keys.get()
                 if session_keys is not None:
@@ -242,18 +252,20 @@ class ToolRegistry:
 
     @staticmethod
     def _hard_bounded(output: str, limit: int) -> str:
-        """A truncation envelope whose serialized length is at most ``limit`` (the prefix shrinks to make room)."""
-        def envelope(prefix: str) -> str:
-            return json.dumps({"truncated": True, "total_chars": len(output),
-                               "returned_chars": len(prefix), "output_prefix": prefix}, ensure_ascii=False)
+        """A truncation envelope whose serialized length is at most ``limit`` (the prefix shrinks to make room). It carries a
+        hint to narrow the request when there is room for it."""
+        def envelope(prefix: str, hint: bool) -> str:
+            return json.dumps({"truncated": True, "total_chars": len(output), "returned_chars": len(prefix),
+                               **({"hint": CUT_HINT} if hint else {}), "output_prefix": prefix}, ensure_ascii=False)
+        hint = len(envelope("", True)) <= limit
         low, high = 0, min(len(output), limit)
         while low < high:
             middle = (low + high + 1) // 2
-            if len(envelope(output[:middle])) <= limit:
+            if len(envelope(output[:middle], hint)) <= limit:
                 low = middle
             else:
                 high = middle - 1
-        bounded = envelope(output[:low])
+        bounded = envelope(output[:low], hint)
         return bounded if len(bounded) <= limit else TRUNCATED_OUTPUT
 
     # -- dispatch ----------------------------------------------------------------
@@ -334,7 +346,7 @@ class ToolRegistry:
 
     def call(self, name: str, arguments: dict) -> str:
         if not self.can_dispatch():
-            raise ValueError("Tool-output character budget exhausted")
+            return NOT_RUN_OUTPUT  # not an error: calls of one round start one after another and may find the budget used up
         if name == "retrieve_evidence" and self.output_limits is None:
             try:
                 if isinstance(arguments, dict) and "arguments_json" in arguments and not isinstance(arguments["arguments_json"], str):

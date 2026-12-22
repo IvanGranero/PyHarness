@@ -10,6 +10,7 @@ import httpx
 from pyharness import Policy, Session, Tool
 from pyharness.testing import ScriptedCall, ScriptedReply, outcomes
 from pyharness.errors import DeadlineExceeded
+from pyharness.tool_registry import BUDGET_USED_OUTPUT, NOT_RUN_OUTPUT, ToolRegistry
 from pyharness.providers.client import LLMClient
 from pyharness.testing import ScriptedModel
 from pyharness.tool_loop import (
@@ -261,14 +262,52 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         batch = ScriptedReply(calls=[ScriptedCall(str(n), "look", {"n": n}) for n in range(6)])
         policy = Policy(tool_output_chars=400, conversation_tool_chars=700)
-        with self.assertLogs(level="ERROR"):
+        with self.assertNoLogs(level="ERROR"):  # the error output of a failed call used to hit the same budget and raise
             result = await Session(ScriptedModel([batch, "done"]), [Tool("look", "Look.", self.SCHEMA, look)],
                                    policy).run("go")
         outputs = [action["output"] for action in result.tool_calls]
-        delivered = sum(len(output) for output in outputs if "budget exhausted" not in output)
+        delivered = sum(len(output) for output in outputs if output not in (BUDGET_USED_OUTPUT, NOT_RUN_OUTPUT))
         self.assertLessEqual(delivered, 700)
-        self.assertTrue(any("budget exhausted" in output for output in outputs))
+        # Calls that find the budget used up are answered, not failed: the model is told to go on with what it has.
+        self.assertTrue(any(output == NOT_RUN_OUTPUT for output in outputs))
+        self.assertFalse(any(output.startswith("{") and "error" in json.loads(output) for output in outputs))
         self.assertEqual(result.text, "done")
+
+    def test_a_call_that_finishes_after_the_budget_was_used_gets_a_marker(self):
+        import threading
+        gate = threading.Barrier(2)
+
+        def look(n=0):
+            gate.wait(timeout=5)  # both calls start while the budget has room
+            return "x" * 100
+
+        registry = ToolRegistry([{"name": "look", "description": "Look.", "parameters": self.SCHEMA}], {"look": look},
+                                output_limits={"tool_output_chars": 100, "conversation_tool_chars": 105})
+        results = []
+
+        def run():
+            with outcomes.track_context("conversation"):  # the budget is counted per conversation
+                results.append(registry.call("look", {}))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(results), 2)
+        self.assertIn(BUDGET_USED_OUTPUT, results)
+        marker = json.loads(BUDGET_USED_OUTPUT)
+        self.assertTrue(marker["truncated"] and "hint" in marker)
+        with outcomes.track_context("conversation"):
+            self.assertEqual(registry.call("look", {}), NOT_RUN_OUTPUT)  # not started: no room for any result
+
+    def test_a_cut_result_says_how_to_narrow_the_request(self):
+        registry = ToolRegistry([{"name": "look", "description": "Look.", "parameters": self.SCHEMA}],
+                                {"look": lambda: "y" * 5000},
+                                output_limits={"tool_output_chars": 1000, "conversation_tool_chars": 5000})
+        output = json.loads(registry.call("look", {}))
+        self.assertTrue(output["truncated"])
+        self.assertIn("narrow", output["hint"])
 
 
 if __name__ == "__main__":

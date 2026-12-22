@@ -61,6 +61,11 @@ compatible where possible, but carry no stable-version guarantee yet.
   `ignored`, `not_read`, the line, match, result and time limits (built from the constants that enforce them), that `write`
   creates directories and `edit` keeps line endings. A host appends its own limits and conventions to the description
   instead of replacing it.
+- A call that meets the conversation's tool-output budget is answered, never failed. A result that finishes after the budget
+  was used up is replaced by a fixed marker (`{"truncated": true, "hint": ...}`, at most one marker per call over the
+  budget); a call that starts after it is answered `{"status": "not_run", "executed": false, "reason": "output"}`. Before,
+  both raised "Tool-output character budget exhausted" and the error output of the failed call raised again. A result cut
+  to the per-call limit says how to narrow the request (`hint`) when the envelope has room. The limits are unchanged.
 - `read`'s `truncated` now means a limit cost output. A window that simply ends before the file does, or starts after
   line 1, is no longer `truncated`: use `next_offset`.
 - A tool call skipped by a limit, deadline or finish request is answered `{"status": "not_run", "executed": false,
